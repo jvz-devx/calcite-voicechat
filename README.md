@@ -126,7 +126,7 @@ Every listener gets a packet of their own, encrypted with AES, so what counts is
 | One broadcast to 100 players | 4.9 ms |
 | 85 speakers with 10 listeners each | 40 ms |
 
-Nearly all of that is encryption: without it, the first two take 0.7 and 1.2 ms. A processor with AES-NI should come closer to that, but it hasn't been measured. On a virtual machine, `grep -c aes /proc/cpuinfo` says whether the guest sees it.
+Nearly all of that is encryption: without it, the first takes 0.7 ms and the broadcast 0.8 ms. A processor with AES-NI should come closer to that, but it hasn't been measured. On a virtual machine, `grep -c aes /proc/cpuinfo` says whether the guest sees it.
 
 When a tick's voice takes more than `voice_budget_ms`, the rest of that tick's packets is dropped and the log says so. To allow more, raise it together with the plugin's budget, and keep it a few milliseconds under that:
 
