@@ -4,7 +4,7 @@ A plugin that lets players on a [Calcite](https://github.com/ellipog/calcite) se
 
 This is an unofficial server for the mod's network protocol, written from scratch. It isn't made or endorsed by the authors of Simple Voice Chat, and contains none of their code or assets.
 
-**Experimental.** The mod's 2.6.28 connects to a real Calcite server and plays what another player says, on Fabric and on NeoForge. Its microphone was tried on NeoForge only, and works. That was with one player on the mod and a test client as the other; everything else is tested with test clients only. It hasn't seen a busy server yet.
+**Experimental.** The mod's 2.6.28 connects to a real Calcite server and plays what another player says, on Fabric and on NeoForge. Its microphone was tried on NeoForge only, and works. The [voice_chat](https://github.com/JKearnsl/voice-chat) mod for Horizon, built for 26.4.1, works both ways too. That was with one player on the mod and a test client as the other; everything else is tested with test clients only. It hasn't seen a busy server yet.
 
 ## What works
 
@@ -167,7 +167,7 @@ That time comes out of the server's 50 ms a tick.
 
 ## Security
 
-Voice is encrypted with AES-128-GCM between each client and the server, with a new random key per connection that's sent over the game connection. The server can hear everything. A packet counts only if its UUID, key and sender's address belong together, and what doesn't read is ignored without an answer. Clients are limited to 100 voice packets a second.
+Voice is encrypted with AES-128-GCM between each client and the server, with a new random key per connection that's sent over the game connection. The server can hear everything. A packet counts only if its UUID, key and sender's address belong together, and what doesn't read is ignored without an answer. Clients are limited to 150 voice packets a second.
 
 ## Build
 

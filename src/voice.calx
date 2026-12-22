@@ -61,8 +61,9 @@ pub struct Outbox {
     pub changed: bool = false
 }
 
-// A client sends 50 voice packets a second, and a few more to keep its connection.
-const MAX_PER_SECOND: i32 = 100
+// A client sends 50 voice packets a second, and a few more to keep its connection. Horizon's
+// voice_chat 1.1.0 ends the speech after nearly each of them, which makes it 100.
+const MAX_PER_SECOND: i32 = 150
 const NOTICE_EVERY_MS: i64 = 30000
 // A message to a player who's still joining gets lost, and clients ask for a key right then.
 const JOIN_MS: i64 = 2000

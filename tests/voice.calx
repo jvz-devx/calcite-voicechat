@@ -510,10 +510,10 @@ fn floods_are_cut_off() {
     let places = row(2, 5.0)
     var batch = List<(u64, List<u8>)>()
     let key = v.members[0].key.copy()
-    for i in 0i64..150 { batch.push((1001u64, datagram(1, key, mic(i, false)))) }
+    for i in 0i64..200 { batch.push((1001u64, datagram(1, key, mic(i, false)))) }
     var out = Outbox()
     voice.receive(mut v, batch, places, 5000, Settings { budget_us: 1000000 }, mut out)
-    assert(out.datagrams.len() == 100)
+    assert(out.datagrams.len() == 150)
 }
 
 @test
