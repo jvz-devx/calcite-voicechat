@@ -16,7 +16,7 @@ const RETRY_MS: i64 = 30000
 const WARN_EVERY_MS: i64 = 60000
 const MAX_WAIT_TICKS: i32 = 40
 
-@plugin(id: "voicechat", name: "Voice chat", version: "0.1.0", api: "1.7")
+@plugin(id: "voicechat", name: "Voice chat", version: "0.2.0", api: "1.7")
 pub struct VoiceChat {
     config: Config
     speak: MaySpeak
@@ -34,6 +34,8 @@ pub struct VoiceChat {
     voicechat: Voicechat
     service: BroadcastService
     on_air: OnAir
+    rules: RulesService
+    set_rules: SetRules
 }
 
 /// The voice between calls. It outlives a reload of the plugin, but not the server.
@@ -343,6 +345,55 @@ pub fn on_start(ctx: GlobalCtx, m: OnAir) ! AbiError {
     var out = Outbox()
     let now = try ctx.server_now_millis()
     voice.put_on_air(mut v, Uuid.new(m.most, m.least), m.ticks, now, mut out)
+    try finish(ctx, mut v, out, now)
+}
+
+/// Sets who hears a player, and from how far. A new call replaces the rules before, and 0, false
+/// and 0 clears them. They hold until the player leaves, also when their voice connects later.
+/// Answers whether it's connected now. Call it from a region. Callers copy this struct.
+@service_fn(service: "voicechat.rules", version: "1.0.0", index: 0, answer: "bool")
+pub struct Rules {
+    pub most: u64
+    pub least: u64
+    /// Players with the same number hear each other anywhere. 0 is no team.
+    pub team: i32
+    /// Only other ghosts hear the player.
+    pub ghost: bool
+    /// How many blocks away the player is heard. 0 is the `distance` setting.
+    pub distance: i32
+}
+
+@export_service("voicechat.rules", version: "1.0.0")
+pub struct RulesService {
+    set: ServeRules
+}
+
+@message(global: "on_set_rules")
+pub struct SetRules {
+    pub most: u64
+    pub least: u64
+    pub team: i32
+    pub ghost: bool
+    pub distance: i32
+}
+
+@export_fn
+pub fn serve_rules(ctx: RegionCtx, r: Rules) -> bool ! AbiError {
+    // Always passed on: the state here doesn't have what other calls in this tick set.
+    try SetRules { most: r.most, least: r.least, team: r.team, ghost: r.ghost, distance: r.distance }.send(ctx, To.Global, Delivery {})
+    let ok(v) = Voice.unpack((try State.of(ctx)).packed.bytes.copy()) else return false
+    let at = v.by_id(Uuid.new(r.most, r.least)) else return false
+    return v.members[at].link == LINK_UP
+}
+
+pub fn on_set_rules(ctx: GlobalCtx, m: SetRules) ! AbiError {
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    let id = Uuid.new(m.most, m.least)
+    // A player who joined just now may not be a member yet.
+    if v.by_id(id) == none { try sync(ctx, mut v, now, try Config.get(ctx), mut out) }
+    if let at = v.by_id(id) { voice.set_rules(mut v, at, m.team, m.ghost, m.distance, mut out) }
     try finish(ctx, mut v, out, now)
 }
 

@@ -7,7 +7,7 @@ module src.state
 import src.wire.{Bad, Reader, Writer}
 import std.uuid.{Uuid}
 
-const LAYOUT: u8 = 1
+const LAYOUT: u8 = 2
 
 // How far a member's voice connection has come.
 /// No voice connection.
@@ -39,6 +39,12 @@ pub struct Member {
     pub broadcasting: bool = false
     /// Until when another plugin has everyone hear the player, or 0.
     pub on_air_until: i64 = 0
+    /// Another plugin's rules for the player. Members with the same team, if not 0, hear each other anywhere.
+    pub team: i32 = 0
+    /// Only other ghosts hear a ghost.
+    pub ghost: bool = false
+    /// How many blocks away the player is heard, or 0 for the setting.
+    pub reach: i32 = 0
     /// The permissions haven't been looked up yet.
     pub fresh: bool = true
     pub window_at: i64 = 0
@@ -113,7 +119,7 @@ impl Voice {
             w.byte(m.link)
             w.word(m.peer)
             w.long(m.heard_at)
-            w.byte(bits([m.disabled, m.may_speak, m.may_listen, m.muted, m.broadcasting, m.fresh, m.group != none]))
+            w.byte(bits([m.disabled, m.may_speak, m.may_listen, m.muted, m.broadcasting, m.fresh, m.group != none, m.ghost]))
             if let g = m.group { w.uuid(g) }
             w.long(m.window_at)
             w.int(m.window_count)
@@ -121,6 +127,8 @@ impl Voice {
             w.long(m.outdated_at)
             w.long(m.rejoin_at)
             w.long(m.on_air_until)
+            w.int(m.team)
+            w.int(m.reach)
         }
         w.varint(i32.wrap(self.groups.len()))
         for g in self.groups {
@@ -159,6 +167,7 @@ impl Voice {
             m.muted = b & 8 != 0
             m.broadcasting = b & 16 != 0
             m.fresh = b & 32 != 0
+            m.ghost = b & 128 != 0
             if b & 64 != 0 { m.group = some(try r.uuid()) }
             m.window_at = try r.long()
             m.window_count = try r.int()
@@ -166,6 +175,8 @@ impl Voice {
             m.outdated_at = try r.long()
             m.rejoin_at = try r.long()
             m.on_air_until = try r.long()
+            m.team = try r.int()
+            m.reach = try r.int()
             v.members.push(m)
         }
         for _ in 0..(try r.varint()) {

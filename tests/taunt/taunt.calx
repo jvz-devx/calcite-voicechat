@@ -1,4 +1,4 @@
-/// A plugin that calls the voice chat's service from a region, for tests/server.py.
+/// A plugin that calls the voice chat's services from a region, for tests/server.py.
 import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
 import calcite.attrs.{command, message, plugin, service_fn}
 import calcite.kit.{Delivery, Source, Text, To}
@@ -7,6 +7,8 @@ import calcite.kit.{Delivery, Source, Text, To}
 pub struct Taunt {
     run: Run
     command: TauntCommand
+    rule: Rule
+    rules: RulesCommand
 }
 
 @service_fn(service: "voicechat.broadcast", version: "1.0.0", index: 0, answer: "bool")
@@ -27,6 +29,38 @@ fn on_run(ctx: RegionCtx, m: Run) ! AbiError {
     let voice = try Start.lookup(ctx, String("voicechat"))
     let heard = try Start { most: id.most, least: id.least, ticks: m.ticks }.call(ctx, voice)
     try ctx.log(LOG_LEVEL_INFO, "taunt {m.ticks}: {heard}")
+}
+
+@service_fn(service: "voicechat.rules", version: "1.0.0", index: 0, answer: "bool")
+pub struct Rules {
+    pub most: u64
+    pub least: u64
+    pub team: i32
+    pub ghost: bool
+    pub distance: i32
+}
+
+@message(region: "on_rule")
+pub struct Rule {
+    pub player: u64
+    pub team: i32
+    pub ghost: bool
+    pub distance: i32
+}
+
+fn on_rule(ctx: RegionCtx, m: Rule) ! AbiError {
+    let id = try ctx.player_uuid(Player { raw: m.player })
+    let voice = try Rules.lookup(ctx, String("voicechat"))
+    let up = try Rules { most: id.most, least: id.least, team: m.team, ghost: m.ghost, distance: m.distance }.call(ctx, voice)
+    try ctx.log(LOG_LEVEL_INFO, "rules {m.team} {m.ghost} {m.distance}: {up}")
+}
+
+@command("rules")
+pub fn rules_command(ctx: GlobalCtx, src: Source, team: i32, ghost: bool, distance: i32) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Only players have rules.")
+    let rule = Rule { player: p.raw, team: team, ghost: ghost, distance: distance }
+    if let err(e) = rule.send(ctx, To.Player(p), Delivery {}) { fail Text.plain(e.name()) }
+    return Text.plain("ok")
 }
 
 @command("taunt")

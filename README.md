@@ -13,7 +13,7 @@ This is an unofficial server for the mod's network protocol, written from scratc
 - Players who turned voice chat off, or aren't connected, show as such to others.
 - Operators can mute players, also over restarts, and broadcast to the whole server.
 - Permissions for speaking, listening, groups, broadcasting and administration.
-- A service with which another plugin has everyone hear a player for a while.
+- Services with which another plugin has everyone hear a player for a while, makes teams and ghosts, or sets how far a player is heard.
 
 ## What it needs
 
@@ -82,7 +82,13 @@ The protocol has no field for a mute by an operator, so other players' clients d
 
 ## For other plugins
 
-The plugin exports the service `voicechat.broadcast`, version 1.0.0. Its one function has everyone on the server hear a player, in every dimension, for a number of ticks. The player doesn't need `voicechat.broadcast`. Copy the declaration, and call it from a region:
+The plugin exports two services. Copy the declaration of the one you want, and call it from a region. `lookup` fails with `not_found` when this plugin isn't there, so you needn't depend on it. Your plugin needs the `messaging` capability.
+
+[tests/taunt](tests/taunt/taunt.calx) is a whole plugin that uses both.
+
+### Broadcasts
+
+`voicechat.broadcast`, version 1.0.0, has everyone on the server hear a player, in every dimension, for a number of ticks. The player doesn't need the permission of the same name.
 
 ```calx
 @service_fn(service: "voicechat.broadcast", version: "1.0.0", index: 0, answer: "bool")
@@ -103,16 +109,36 @@ fn taunt(ctx: RegionCtx, player: Player) ! AbiError {
 - It answers `false`, and does nothing, for a player nobody can hear: one who isn't connected, turned voice chat off, is muted, or doesn't have `voicechat.speak`.
 - A new call replaces the time that was left. 0 ticks ends it.
 - It starts a tick after the call, and ends when the player leaves.
-- `lookup` fails with `not_found` when this plugin isn't there, so you needn't depend on it. Your plugin needs the `messaging` capability.
 
-[tests/taunt](tests/taunt/taunt.calx) is a whole plugin that uses it.
+### Rules for a player
+
+`voicechat.rules`, version 1.0.0, says who hears a player, and from how far:
+
+```calx
+@service_fn(service: "voicechat.rules", version: "1.0.0", index: 0, answer: "bool")
+pub struct Rules {
+    pub most: u64
+    pub least: u64
+    pub team: i32
+    pub ghost: bool
+    pub distance: i32
+}
+```
+
+- **`team`**: players with the same number hear each other anywhere, in another dimension too, and whatever voice chat groups they're in. One who's near hears the player from where they stand, one who's farther away without a direction. A whisper only reaches who's near. Others hear the player as usual. 0 is no team.
+- **`ghost`**: only other ghosts hear the player. This goes before teams, groups and broadcasts. A ghost hears everyone as usual.
+- **`distance`**: how many blocks away the player is heard, up to 1024. A whisper scales along, by `whisper_distance / distance` in the settings. 0 is the `distance` setting.
+- A new call replaces all three. `0, false, 0` clears them. They start a tick after the call and end when the player leaves.
+- It answers whether the player's voice is connected. If not, the rules are kept for when it is.
+- Mutes and permissions still hold.
+- Calling it again with the same values is cheap, as nothing is stored then.
 
 ## Limits
 
 - **Voice comes in steps of 50 ms.** Calcite hands plugins their datagrams once a tick. On a server that can't keep up 20 ticks a second, voice stutters.
 - **About 100 people can talk at once**, as Calcite passes on 256 datagrams a tick and each speaker sends 50 a second. What the processor can take may be less.
 - **After Calcite's hot restart (`/restart`), players have to rejoin** to get voice back. Calcite keeps them connected but forgets which mod channels their client has. The plugin tells them in the chat. An ordinary restart is fine.
-- Spectators speak and are heard like other players.
+- Spectators speak and are heard like other players, unless another plugin makes them [ghosts](#rules-for-a-player).
 - Mod versions with another compatibility version, such as 21, don't work.
 
 ## Performance

@@ -71,6 +71,8 @@ const JOIN_MS: i64 = 2000
 const REJOIN_MS: i64 = 15000
 const SILENT_KEEP_ALIVES: i64 = 10
 const TICK_MS: i64 = 50
+/// The farthest another plugin can have a player heard, in blocks.
+pub const MAX_REACH: i32 = 1024
 
 fn state_of(m: Member) -> StateInfo {
     return StateInfo { player: m.id, name: m.name.copy(), disabled: m.disabled, disconnected: m.link != LINK_UP, group: m.group }
@@ -248,6 +250,18 @@ pub fn put_on_air(v: mut Voice, id: Uuid, ticks: i32, now: i64, out: mut Outbox)
     out.changed = true
 }
 
+/// Sets another plugin's rules for a player, in place of the ones before. They hold until the
+/// player leaves.
+pub fn set_rules(v: mut Voice, at: usize, team: i32, ghost: bool, distance: i32, out: mut Outbox) {
+    let reach = distance.max(0).min(MAX_REACH)
+    let m = v.members[at].copy()
+    if m.team == team and m.ghost == ghost and m.reach == reach { return }
+    v.members[at].team = team
+    v.members[at].ghost = ghost
+    v.members[at].reach = reach
+    out.changed = true
+}
+
 // --- groups --------------------------------------------------------------------------------------
 
 /// Whether a group may have this name or password: 1 to 24 characters, none a control character,
@@ -418,16 +432,23 @@ fn speak(v: mut Voice, at: usize, m: Mic, ciphers: List<AesGcm?>, places: List<P
         if let g = v.group_at(id) { nearby = nearby and v.groups[g].kind == GROUP_OPEN }
     }
     let flat = proto.group_sound(speaker, m)
-    let reach = if m.whispering { s.whisper_distance } else { s.distance }
-    let placed = if nearby { proto.player_sound(speaker, m, f32.nearest(reach)) } else { List<u8>() }
+    let ghost = v.members[at].ghost
+    let team = v.members[at].team
+    let theirs = v.members[at].reach
+    let full = if theirs > 0 { f64(theirs) } else { s.distance }
+    let reach = if m.whispering { full * s.whisper_distance / s.distance } else { full }
+    let placed = if nearby or team != 0 { proto.player_sound(speaker, m, f32.nearest(reach)) } else { List<u8>() }
     let from = at_place[at]
     // A block of margin, as the listener may have moved since the tick began.
     let limit = (reach + 1.0) * (reach + 1.0)
     for i in 0..v.members.len() {
         if i == at or v.members[i].link != LINK_UP or v.members[i].disabled { continue }
+        if ghost and not v.members[i].ghost { continue }
         let together = group != none and v.members[i].group == group
+        // Teammates hear the player whatever groups they're in.
+        let mate = team != 0 and v.members[i].team == team
         var near = false
-        if nearby and not together {
+        if (nearby or (mate and not on_air)) and not together {
             if let a = from {
                 if let b = at_place[i] {
                     let dx = places[a].x - places[b].x
@@ -436,13 +457,13 @@ fn speak(v: mut Voice, at: usize, m: Mic, ciphers: List<AesGcm?>, places: List<P
                     near = places[a].world == places[b].world and dx * dx + dy * dy + dz * dz <= limit
                 }
             }
-            if near {
+            if near and not mate {
                 if let id = v.members[i].group {
                     if let g = v.group_at(id) { near = v.groups[g].kind != GROUP_ISOLATED }
                 }
             }
         }
-        if not (on_air or together or near) { continue }
+        if not (on_air or together or near or (mate and not m.whispering)) { continue }
         if not v.members[i].may_listen {
             notify(mut v.members[i], now, "You don't have permission to listen to voice chat", mut out)
             continue

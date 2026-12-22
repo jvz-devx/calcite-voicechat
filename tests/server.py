@@ -211,6 +211,56 @@ def service(s, w):
     time.sleep(0.6)
 
 
+def rules(s, w):
+    """Another plugin makes teams and ghosts. Alice and Bob are together, Carol is in the Nether."""
+    def rule(c, team, ghost, distance, answer="true"):
+        at = len(s.lines)
+        c.command(f"rules {team} {str(ghost).lower()} {distance}")
+        until("the service's answer", lambda: s.said(f"rules {team} {str(ghost).lower()} {distance}: {answer}", at))
+        time.sleep(0.2)
+
+    s.run("tp Bob Alice", "Teleported")
+    rule(w.a, 7, False, 0)
+    rule(w.b, 7, False, 0)
+    rule(w.c, 7, False, 0)
+    assert [x["kind"] for x in hears(w.a, [w.b, w.c])] == [2, 3]
+    hears(w.a, [w.b], [w.c], whisper=True)
+    rule(w.a, 7, True, 0)
+    hears(w.a, [], [w.b, w.c])
+    hears(w.b, [w.a, w.c])
+    rule(w.c, 7, True, 0)
+    hears(w.a, [w.c], [w.b])
+    s.run("execute in minecraft:overworld run tp Bob 100 -60 0", "Teleported")
+    rule(w.a, 0, False, 0)
+    s.run("execute in minecraft:overworld run tp Alice 0 -60 0", "Teleported")
+    time.sleep(0.3)
+    hears(w.a, [], [w.b, w.c])
+    rule(w.a, 0, False, 150)
+    sound, = hears(w.a, [w.b], [w.c])
+    assert sound["kind"] == 2 and sound["distance"] == 150.0
+    # Rules set before the voice connection hold once there is one.
+    d = join(s, "Fay", voice=False)
+    s.run("tp Fay Alice", "Teleported")
+    rule(d, 0, True, 0, "false")
+    d.request()
+    until("Fay's voice", lambda: d.voice_up)
+    hears(d, [], [w.a, w.b])
+    hears(w.a, [d, w.b])
+    # They end when the player leaves.
+    d.leave()
+    until("Alice to see Fay go", lambda: d.id not in w.a.states)
+    d = join(s, "Fay")
+    s.run("tp Fay Alice", "Teleported")
+    time.sleep(0.3)
+    hears(d, [w.a], [w.b])
+    d.leave()
+    for c in (w.a, w.b, w.c):
+        rule(c, 0, False, 0)
+    s.run("tp Bob Alice", "Teleported")
+    time.sleep(0.3)
+    hears(w.a, [w.b], [w.c])
+
+
 def turned_off(s, w):
     w.b.payload("voicechat:update_state", b"\x01")
     until("Alice to see it", lambda: w.a.states[w.b.id]["disabled"])
@@ -318,7 +368,7 @@ def restart_on_a_taken_port(s, w):
 
 # Each runs on a server of its own, all at once.
 SUITES = {
-    "play": [handshake, proximity_and_whisper, groups, admin, service, turned_off, hostile_packets, other_versions],
+    "play": [handshake, proximity_and_whisper, groups, admin, service, rules, turned_off, hostile_packets, other_versions],
     "hot restart": [two_players, lost_connection, hot_restart],
     "restart": [two_players, restart_on_a_taken_port],
 }
