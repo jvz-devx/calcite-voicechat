@@ -117,16 +117,17 @@ fn taunt(ctx: RegionCtx, player: Player) ! AbiError {
 
 ## Performance
 
-Every listener gets a packet of their own, encrypted with AES, so what counts is speakers times listeners. This is what one tick's voice took on a desktop PC **without** AES in hardware, against a budget of 10 ms:
+Every listener gets a packet of their own, encrypted with AES, so what counts is speakers times listeners. This is the median CPU time of one tick's voice, which should stay under the plugin's budget of 10 ms:
 
-| | Time per tick |
-| --- | --- |
-| 20 speakers with 10 listeners each, 2 packets a speaker | 6.5 ms |
-| The same with 3 packets a speaker | 9.6 ms |
-| One broadcast to 100 players | 4.9 ms |
-| 85 speakers with 10 listeners each | 40 ms |
+| | Ryzen 9 7950X, AES in hardware | A desktop PC without it |
+| --- | --- | --- |
+| 20 speakers with 10 listeners each, 2 packets a speaker | 0.3 ms | 7.0 ms |
+| The same with 3 packets a speaker | 0.4 ms | 10.5 ms |
+| One broadcast to 100 players | 0.4 ms | 5.3 ms |
+| 85 speakers with 10 listeners each | 1.8 ms | 45 ms |
+| 50 speakers in one crowd | 4.4 ms | 118 ms |
 
-Nearly all of that is encryption: without it, the first takes 0.7 ms and the broadcast 0.8 ms. A processor with AES-NI should come closer to that, but it hasn't been measured. On a virtual machine, `grep -c aes /proc/cpuinfo` says whether the guest sees it.
+So run it on a processor with AES. On a virtual machine, `grep -c aes /proc/cpuinfo` says whether the guest sees it. If it says 0, the hypervisor or the firmware hides it.
 
 When a tick's voice takes more than `voice_budget_ms`, the rest of that tick's packets is dropped and the log says so. To allow more, raise it together with the plugin's budget, and keep it a few milliseconds under that:
 
