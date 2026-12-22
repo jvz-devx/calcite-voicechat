@@ -4,7 +4,7 @@ A plugin that lets players on a [Calcite](https://github.com/ellipog/calcite) se
 
 This is an unofficial server for the mod's network protocol, written from scratch. It isn't made or endorsed by the authors of Simple Voice Chat, and contains none of their code or assets.
 
-**Experimental.** The mod's 2.6.28 for Fabric and for NeoForge both connect, play what another player says and are heard, on a real Calcite server. That was with one player on the mod and a test client as the other; everything else is tested with test clients only. It hasn't seen a busy server yet.
+**Experimental.** The mod's 2.6.28 connects to a real Calcite server and plays what another player says, on Fabric and on NeoForge. Its microphone was tried on NeoForge only, and works. That was with one player on the mod and a test client as the other; everything else is tested with test clients only. It hasn't seen a busy server yet.
 
 ## What works
 
