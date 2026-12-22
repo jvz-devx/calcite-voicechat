@@ -1,0 +1,455 @@
+/// A server for Simple Voice Chat clients. The global instance does all of it: the listener's
+/// batches arrive there, and it knows where every player is.
+import calcite.{AbiError, AsyncOp, CALL_KIND_MESSAGE, Connection, GlobalCtx, LOG_LEVEL_INFO, LOG_LEVEL_WARN, MESSAGE_TARGET_GLOBAL, NetCtx, Player, RegionCtx, SCOPE_NET, STATUS_BAD_HANDLE, STATUS_NOT_FOUND, STATUS_STALE_HANDLE}
+import calcite.attrs.{Owner, command, every, export_fn, export_service, io, message, plugin, service_fn, session}
+import calcite.kit.{Argument, Delivery, IoResult, Part, Source, Text, To, to_bytes, udp_messages, udp_reply}
+import src.blob.{Blob}
+import src.config.{Config, MayAdmin, MayBroadcast, MayGroup, MayListen, MaySpeak, Muted, Mutes}
+import src.payloads.{arrived, connection_of, register}
+import src.protocol_v20 as proto
+import src.state.{LINK_UP, Voice}
+import src.voice
+import src.voice.{Outbox, Place}
+import std.uuid.{Uuid}
+
+const RETRY_MS: i64 = 30000
+const WARN_EVERY_MS: i64 = 60000
+const MAX_WAIT_TICKS: i32 = 40
+
+@plugin(id: "voicechat", name: "Voice chat", version: "0.1.0", api: "1.7")
+pub struct VoiceChat {
+    config: Config
+    speak: MaySpeak
+    listen: MayListen
+    groups: MayGroup
+    broadcast: MayBroadcast
+    admin: MayAdmin
+    mutes: Mutes
+    state: State
+    payloads: Payloads
+    from_connection: FromConnection
+    tell: Tell
+    datagrams: OnDatagrams
+    pulse: Pulse
+    voicechat: Voicechat
+    service: BroadcastService
+    on_air: OnAir
+}
+
+/// The voice between calls. It outlives a reload of the plugin, but not the server.
+@session(per: Owner.Global)
+pub struct State {
+    pub packed: Blob = Blob()
+}
+
+/// A line for a player, sent from the region they're in.
+@message(region: "on_tell")
+pub struct Tell {
+    pub player: u64
+    pub text: String
+    pub overlay: bool
+}
+
+fn on_tell(ctx: RegionCtx, m: Tell) ! AbiError {
+    let text = try Text.plain(m.text).component(ctx)
+    // They may have left by now.
+    if let err(_) = ctx.player_send(Player { raw: m.player }, text, m.overlay) { return }
+}
+
+fn tell_later(ctx: GlobalCtx, player: u64, text: String, overlay: bool) {
+    let m = Tell { player: player, text: text.copy(), overlay: overlay }
+    if let err(_) = m.send(ctx, To.Player(Player { raw: player }), Delivery {}) { return }
+}
+
+fn open(ctx: GlobalCtx) -> Voice ! AbiError {
+    let stored = try State.of(ctx)
+    if stored.packed.bytes.is_empty() { return Voice() }
+    // What another version of the plugin left starts afresh; clients come back by themselves.
+    return match Voice.unpack(stored.packed.bytes.copy()) {
+        ok(v) => v,
+        err(_) => Voice(),
+    }
+}
+
+/// Does what the voice decided, and stores it.
+fn finish(ctx: GlobalCtx, v: mut Voice, out: Outbox, now: i64) ! AbiError {
+    for p in out.payloads {
+        // A client that left, or that doesn't have the channel, misses it.
+        if let err(_) = ctx.custom_payload_send(Connection { raw: p.connection }, String(p.channel), p.data) { continue }
+    }
+    if v.listener != 0 {
+        let op = AsyncOp { raw: v.listener }
+        for d in out.datagrams {
+            if let err(_) = udp_reply(ctx, op, d.peer, d.data) { continue }
+        }
+    }
+    for n in out.notices { tell_later(ctx, n.player, n.text, not n.in_chat) }
+    var changed = out.changed
+    if out.dropped > 0 and now - v.warned_at >= WARN_EVERY_MS {
+        v.warned_at = now
+        changed = true
+        try ctx.log(LOG_LEVEL_WARN, "Voice took all of its {(try Config.get(ctx)).voice_budget_ms} ms in one tick, so some was dropped. The README says what helps.")
+    }
+    if changed { try State { packed: Blob { bytes: v.pack() } }.put(ctx) }
+}
+
+// --- payloads from clients -----------------------------------------------------------------------
+
+/// What a client sent, on its way from its connection to the global instance.
+@message(global: "on_payload")
+pub struct FromConnection {
+    pub player: u64
+    pub connection: u64
+    pub name: String
+    pub data: Blob
+    /// How many ticks it has waited for the player to be listed.
+    pub waited: i32
+}
+
+pub struct Payloads {}
+
+impl Part for Payloads {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try register(ctx)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE or ((token >> 56) & 15) != u64(SCOPE_NET) { return none }
+        _ = target
+        // One that can't be passed on is dropped: a client mustn't be able to fault the plugin.
+        if let err(_) = pass_on(NetCtx { token: token }, data) { return some(0) }
+        return some(0)
+    }
+}
+
+fn pass_on(ctx: NetCtx, data: List<u8>) ! AbiError {
+    let a = (try arrived(ctx, data.len())) else return
+    let m = FromConnection { player: a.player, connection: a.connection, name: a.channel.copy(), data: Blob { bytes: data.copy() }, waited: 0 }
+    try ctx.message_send(MESSAGE_TARGET_GLOBAL, 0, FromConnection.channel(), to_bytes(m.to_nbt()), 0)
+}
+
+// --- the listener --------------------------------------------------------------------------------
+
+fn listen(ctx: GlobalCtx, v: mut Voice, cfg: Config, now: i64, out: mut Outbox) ! AbiError {
+    let address = cfg.address()
+    if v.listener != 0 {
+        var gone = v.address != address
+        if gone { if let err(_) = ctx.async_cancel(AsyncOp { raw: v.listener }) { gone = true } }
+        // A reload of the plugin closes its listener.
+        if let err(e) = ctx.async_result(AsyncOp { raw: v.listener }) {
+            gone = gone or e.code == STATUS_STALE_HANDLE or e.code == STATUS_NOT_FOUND or e.code == STATUS_BAD_HANDLE
+        }
+        if not gone { return }
+        v.listener = 0
+        v.listening = false
+        v.retry_at = 0
+        out.changed = true
+    }
+    if now < v.retry_at { return }
+    v.address = address.copy()
+    v.retry_at = now + RETRY_MS
+    out.changed = true
+    match ctx.async_udp_listen(address, OnDatagrams.callback()) {
+        ok(op) => { v.listener = op.raw },
+        err(e) => { try no_listener(ctx, mut v, e.name()) },
+    }
+}
+
+fn no_listener(ctx: GlobalCtx, v: mut Voice, why: String) ! AbiError {
+    v.listener = 0
+    v.listening = false
+    if v.failed { return }
+    v.failed = true
+    try ctx.log(LOG_LEVEL_WARN, "Voice can't listen on UDP {v.address}: {why}. It tries again every {RETRY_MS / 1000} seconds.")
+}
+
+@io
+pub fn on_datagrams(ctx: GlobalCtx, r: IoResult) ! AbiError {
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    let cfg = try Config.get(ctx)
+    if not r.ok {
+        try no_listener(ctx, mut v, r.error)
+        v.retry_at = now + RETRY_MS
+        out.changed = true
+        try finish(ctx, mut v, out, now)
+        return
+    }
+    if not v.listening {
+        v.failed = false
+        v.told = told(cfg)
+        voice.listening(mut v, cfg.settings(), mut out)
+        try ctx.log(LOG_LEVEL_INFO, "Voice listens on UDP {v.address}")
+    }
+    var batch = List<(u64, List<u8>)>()
+    for m in try udp_messages(r.data) { batch.push((m.peer, m.data.copy())) }
+    if not batch.is_empty() {
+        var places = List<Place>()
+        for p in try ctx.server_players() { places.push(Place { player: p.player, world: p.world, x: p.x, y: p.y, z: p.z }) }
+        voice.receive(mut v, batch, places, now, cfg.settings(), mut out)
+    }
+    try finish(ctx, mut v, out, now)
+}
+
+// The settings a client gets with its key. When they change, it needs a new one.
+fn told(cfg: Config) -> String {
+    let s = cfg.settings()
+    return "{s.port} {s.voice_host} {s.distance} {s.codec} {s.mtu} {s.keep_alive_ms} {s.groups} {s.recording}"
+}
+
+// --- players -------------------------------------------------------------------------------------
+
+// A player who left just now may do nothing.
+fn has(ctx: GlobalCtx, p: Player, node: str) -> bool {
+    return match ctx.permission_check(p, String(node)) {
+        ok(yes) => yes,
+        err(_) => false,
+    }
+}
+
+/// Brings the members in line with who's online and what they may do.
+fn sync(ctx: GlobalCtx, v: mut Voice, now: i64, cfg: Config, out: mut Outbox) ! AbiError {
+    let players = try ctx.server_players()
+    for p in players {
+        if let at = v.by_id(Uuid.new(p.uuid_most, p.uuid_least)) {
+            if v.members[at].player != p.player { voice.moved(mut v, at, p.player, connection_of(p.player), now, cfg.settings(), mut out) }
+        }
+    }
+    var online = Set<u64>()
+    for p in players { online.insert(p.player) }
+    voice.leave(mut v, online, mut out)
+    var muted = Set<Uuid>()
+    for m in (try Mutes.of(ctx)).players { muted.insert(Uuid.new(m.most, m.least)) }
+    var known = Map<u64, usize>()
+    for i in 0..v.members.len() { known.insert(v.members[i].player, i) }
+    for p in players {
+        let player = Player { raw: p.player }
+        let id = Uuid.new(p.uuid_most, p.uuid_least)
+        var at = known.get(p.player) ?? v.members.len()
+        if at == v.members.len() {
+            let ok(name) = ctx.player_name(player) else continue
+            voice.join(mut v, id, p.player, name, mut out)
+            at = v.members.len() - 1
+        }
+        let speak = has(ctx, player, MaySpeak.node())
+        let hear = has(ctx, player, MayListen.node())
+        let air = has(ctx, player, MayBroadcast.node())
+        voice.allow(mut v, at, speak, hear, air, muted.contains(id), mut out)
+    }
+}
+
+@every(ticks: 10)
+pub fn pulse(ctx: GlobalCtx) ! AbiError {
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    let cfg = try Config.get(ctx)
+    try sync(ctx, mut v, now, cfg, mut out)
+    try listen(ctx, mut v, cfg, now, mut out)
+    if v.listening and v.told != told(cfg) {
+        v.told = told(cfg)
+        voice.listening(mut v, cfg.settings(), mut out)
+    }
+    voice.tell_problems(mut v, now, mut out)
+    voice.keep_alive(mut v, now, cfg.settings(), mut out)
+    try finish(ctx, mut v, out, now)
+}
+
+pub fn on_payload(ctx: GlobalCtx, m: FromConnection) ! AbiError {
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    let cfg = try Config.get(ctx)
+    if v.by_player(m.player) == none { try sync(ctx, mut v, now, cfg, mut out) }
+    if let at = v.by_player(m.player) {
+        payload(ctx, mut v, at, m, now, cfg, mut out)
+    } else if m.waited < MAX_WAIT_TICKS {
+        // A client asks for its key as it joins, which can be before the server lists the player.
+        var again = m.copy()
+        again.waited += 1
+        try again.send(ctx, To.Global, Delivery {})
+    }
+    try finish(ctx, mut v, out, now)
+}
+
+fn payload(ctx: GlobalCtx, v: mut Voice, at: usize, m: FromConnection, now: i64, cfg: Config, out: mut Outbox) {
+    let data = m.data.bytes.copy()
+    if m.name == proto.REQUEST_SECRET {
+        let ok(version) = proto.read_request_secret(data) else return
+        voice.request_secret(mut v, at, m.connection, version, now, cfg.settings(), mut out)
+        return
+    }
+    // The rest is for clients that asked for a key.
+    if v.members[at].connection != m.connection { return }
+    if m.name == proto.UPDATE_STATE {
+        if let ok(disabled) = proto.read_update_state(data) { voice.update_state(mut v, at, disabled, mut out) }
+        return
+    }
+    if m.name == proto.LEAVE_GROUP {
+        voice.leave_group(mut v, at, mut out)
+        return
+    }
+    if m.name != proto.CREATE_GROUP and m.name != proto.JOIN_GROUP { return }
+    if not cfg.groups { return }
+    let p = Player { raw: m.player }
+    if not has(ctx, p, MayGroup.node()) {
+        tell_later(ctx, m.player, "You don't have permission to use voice chat groups", true)
+        return
+    }
+    if m.name == proto.CREATE_GROUP {
+        if let ok(g) = proto.read_create_group(data) { voice.create_group(mut v, at, g, mut out) }
+    } else {
+        if let ok(g) = proto.read_join_group(data) { voice.join_group(mut v, at, g, mut out) }
+    }
+}
+
+// --- the service for other plugins ----------------------------------------------------------------
+
+/// Has everyone on the server hear a player for a while. A new call replaces the time that was
+/// left, and 0 ticks ends it. Answers whether the player can be heard: they're connected, didn't
+/// turn voice chat off, and are neither muted nor without `voicechat.speak`. Call it from a
+/// region. Callers copy this struct.
+@service_fn(service: "voicechat.broadcast", version: "1.0.0", index: 0, answer: "bool")
+pub struct Start {
+    /// The halves of the player's UUID, as `player_uuid` gives them.
+    pub most: u64
+    pub least: u64
+    pub ticks: i32
+}
+
+@export_service("voicechat.broadcast", version: "1.0.0")
+pub struct BroadcastService {
+    start: ServeStart
+}
+
+@message(global: "on_start")
+pub struct OnAir {
+    pub most: u64
+    pub least: u64
+    pub ticks: i32
+}
+
+@export_fn
+pub fn serve_start(ctx: RegionCtx, s: Start) -> bool ! AbiError {
+    let ok(v) = Voice.unpack((try State.of(ctx)).packed.bytes.copy()) else return false
+    let heard = voice.can_be_heard(v, Uuid.new(s.most, s.least))
+    if heard or s.ticks <= 0 { try OnAir { most: s.most, least: s.least, ticks: s.ticks }.send(ctx, To.Global, Delivery {}) }
+    return heard
+}
+
+pub fn on_start(ctx: GlobalCtx, m: OnAir) ! AbiError {
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    voice.put_on_air(mut v, Uuid.new(m.most, m.least), m.ticks, now, mut out)
+    try finish(ctx, mut v, out, now)
+}
+
+// --- the command ---------------------------------------------------------------------------------
+
+pub enum Action {
+    Mute
+    Unmute
+    Broadcast
+    Status
+}
+
+impl Argument for Action {
+    const READS: str = "word"
+
+    fn parse_arg(raw: String) -> Action ! String {
+        if raw == "mute" { return Action.Mute }
+        if raw == "unmute" { return Action.Unmute }
+        if raw == "broadcast" { return Action.Broadcast }
+        if raw == "status" { return Action.Status }
+        fail "Use mute, unmute, broadcast or status"
+    }
+
+    fn suggest_arg(partial: String) -> List<String> {
+        var all = List<String>()
+        for a in ["mute", "unmute", "broadcast", "status"] {
+            if a.starts_with(partial) { all.push(String(a)) }
+        }
+        return all
+    }
+}
+
+@command("voicechat")
+pub fn voicechat(ctx: GlobalCtx, src: Source, action: Action, value: String?) -> Text ! Text {
+    let node_ok = match src.player() {
+        some(p) => match action {
+            Action.Broadcast => has(ctx, p, MayBroadcast.node()),
+            _ => has(ctx, p, MayAdmin.node()),
+        },
+        none => true,
+    }
+    if not node_ok { fail Text.plain("You don't have permission to do that.") }
+    var v = try open(ctx)
+    var out = Outbox()
+    let now = try ctx.server_now_millis()
+    let cfg = try Config.get(ctx)
+    try sync(ctx, mut v, now, cfg, mut out)
+    let said = match action {
+        Action.Status => status(v),
+        Action.Broadcast => try broadcast(mut v, src, value, mut out),
+        Action.Mute => try mute(ctx, v, value),
+        Action.Unmute => try unmute(ctx, value),
+    }
+    try sync(ctx, mut v, now, cfg, mut out)
+    try finish(ctx, mut v, out, now)
+    return Text.plain(said)
+}
+
+fn status(v: Voice) -> String {
+    var up = 0
+    var muted = List<String>()
+    for m in v.members {
+        if m.link == LINK_UP { up += 1 }
+        if m.muted { muted.push(m.name.copy()) }
+    }
+    let where = if v.listening { "Listening on UDP {v.address}." } else { "Not listening: UDP {v.address} didn't open." }
+    let quiet = if muted.is_empty() { String() } else { " Muted and online: {muted.join(", ")}." }
+    return "{where} {up} of {v.members.len()} players connected, {v.groups.len()} groups.{quiet}"
+}
+
+fn broadcast(v: mut Voice, src: Source, value: String?, out: mut Outbox) -> String ! Text {
+    let p = src.player() else fail Text.plain("Only players can broadcast.")
+    let at = v.by_player(p.raw) else fail Text.plain("You aren't online yet.")
+    let word = value.copy() ?? String()
+    if word != "on" and word != "off" { fail Text.plain("Use /voicechat broadcast on or off.") }
+    v.members[at].broadcasting = word == "on"
+    out.changed = true
+    return if word == "on" { "Everyone on the server hears you now." } else { "You're no longer broadcasting." }
+}
+
+fn mute(ctx: GlobalCtx, v: Voice, value: String?) -> String ! Text {
+    let name = value.copy() else fail Text.plain("Say who to mute.")
+    let at = v.members.position(|m| m.name.to_lower_root() == name.to_lower_root()) else fail Text.plain("{name} isn't online.")
+    let (most, least) = halves(v.members[at].id)
+    var mutes = try Mutes.of(ctx)
+    if mutes.players.position(|m| m.most == most and m.least == least) != none { fail Text.plain("{name} is already muted.") }
+    mutes.players.push(Muted { most: most, least: least, name: v.members[at].name.copy() })
+    try mutes.put(ctx)
+    return "Muted {v.members[at].name} in voice chat."
+}
+
+fn unmute(ctx: GlobalCtx, value: String?) -> String ! Text {
+    let name = value.copy() else fail Text.plain("Say who to unmute.")
+    var mutes = try Mutes.of(ctx)
+    let at = mutes.players.position(|m| m.name.to_lower_root() == name.to_lower_root()) else fail Text.plain("{name} isn't muted.")
+    let who = mutes.players.remove(at)
+    try mutes.put(ctx)
+    return "Unmuted {who.name} in voice chat."
+}
+
+fn halves(id: Uuid) -> (u64, u64) {
+    let b = id.to_bytes()
+    var most: u64 = 0
+    var least: u64 = 0
+    for i in 0usize..8 {
+        most = most << 8 | u64(b[i])
+        least = least << 8 | u64(b[i + 8])
+    }
+    return (most, least)
+}

@@ -1,0 +1,66 @@
+/// The game connection's side. A client's payload arrives in a net call, which has no state, so
+/// it's checked for size and rate there and handed to the global instance.
+module src.payloads
+
+import calcite.{AbiError, Connection, GlobalCtx, NetCtx, PROTOCOL_STATE_PLAY}
+import src.protocol_v20 as proto
+import src.wire.{Reader, Writer}
+
+// The connection a net call is about.
+const CURRENT: u64 = 0x0900000000000000
+const MAX_PAYLOAD: usize = 2100
+const WINDOW_MS: i64 = 5000
+const MAX_IN_WINDOW: i32 = 80
+
+/// A payload that's let through, with whose it is.
+pub struct Arrived {
+    pub player: u64
+    pub connection: u64
+    pub channel: String
+}
+
+/// Registers every channel of the protocol, as clients check that the server has them.
+pub fn register(ctx: GlobalCtx) ! AbiError {
+    for channel in [proto.REQUEST_SECRET, proto.UPDATE_STATE, proto.CREATE_GROUP, proto.JOIN_GROUP, proto.LEAVE_GROUP,
+        proto.SECRET, proto.STATE, proto.STATES, proto.REMOVE_STATE, proto.ADD_GROUP, proto.REMOVE_GROUP, proto.JOINED_GROUP,
+        proto.ADD_CATEGORY, proto.REMOVE_CATEGORY] {
+        try ctx.channel_register(String(channel), 1u32 << PROTOCOL_STATE_PLAY)
+    }
+}
+
+/// The payload of this net call, unless it's another plugin's, too large or one too many.
+pub fn arrived(ctx: NetCtx, size: usize) -> Arrived? ! AbiError {
+    let channel = try ctx.custom_payload_channel()
+    if not channel.starts_with("voicechat:") or size > MAX_PAYLOAD { return none }
+    let current = Connection { raw: CURRENT }
+    if not (try within_rate(ctx, current)) { return none }
+    let player = try ctx.connection_player(current)
+    return some(Arrived { player: player.raw, connection: connection_of(player.raw), channel: channel })
+}
+
+/// A player's connection: their handle has its slot and generation. `player_connection` says the
+/// same, but not in the global instance, nor yet as they join, which is when clients ask for a key.
+pub fn connection_of(player: u64) -> u64 {
+    return (player & 0x00ffffffffffffff) | CURRENT
+}
+
+fn within_rate(ctx: NetCtx, current: Connection) -> bool ! AbiError {
+    let now = try ctx.server_now_millis()
+    var since = now
+    var count = 0
+    var r = Reader.new(try ctx.connection_state_read(current))
+    if r.left() == 12 {
+        if let ok(v) = r.long() { since = v }
+        if let ok(v) = r.int() { count = v }
+    }
+    if now - since >= WINDOW_MS or now < since {
+        since = now
+        count = 0
+    }
+    if count >= MAX_IN_WINDOW { return false }
+    var w = Writer()
+    w.long(since)
+    w.int(count + 1)
+    try ctx.connection_state_write(current, w.out)
+    return true
+}

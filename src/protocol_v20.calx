@@ -1,0 +1,286 @@
+/// The wire format of Simple Voice Chat's compatibility version 20, which its 2.6 releases speak.
+///
+/// Two transports carry it. Custom payloads on the game connection set a player up, and share
+/// states and groups. UDP carries the audio, each packet sealed with AES-128-GCM under a key the
+/// player got over the game connection.
+///
+///     to the server:  ff, player UUID, byte array of (12-byte IV, sealed packet, 16-byte tag)
+///     to a client:    ff, byte array of (12-byte IV, sealed packet, 16-byte tag)
+///
+/// A sealed packet is its type byte, then its fields.
+module src.protocol_v20
+
+import src.wire.{Bad, Reader, Writer}
+import std.crypto.{AesGcm, random_bytes}
+import std.uuid.{Uuid}
+
+pub const COMPATIBILITY: i32 = 20
+
+// Payload channels.
+pub const REQUEST_SECRET: str = "voicechat:request_secret"
+pub const UPDATE_STATE: str = "voicechat:update_state"
+pub const CREATE_GROUP: str = "voicechat:create_group"
+pub const JOIN_GROUP: str = "voicechat:set_group"
+pub const LEAVE_GROUP: str = "voicechat:leave_group"
+pub const SECRET: str = "voicechat:secret"
+pub const STATE: str = "voicechat:state"
+pub const STATES: str = "voicechat:states"
+pub const REMOVE_STATE: str = "voicechat:remove_state"
+pub const ADD_GROUP: str = "voicechat:add_group"
+pub const REMOVE_GROUP: str = "voicechat:remove_group"
+pub const JOINED_GROUP: str = "voicechat:joined_group"
+pub const ADD_CATEGORY: str = "voicechat:add_category"
+pub const REMOVE_CATEGORY: str = "voicechat:remove_category"
+
+pub const MAX_GROUP_NAME: usize = 24
+const MAX_PASSWORD: usize = 512
+pub const MAX_OPUS: usize = 1275
+const MAX_SEALED: usize = 2048
+const MAGIC: u8 = 0xff
+const IV_LEN: usize = 12
+
+const MIC: u8 = 1
+const PLAYER_SOUND: u8 = 2
+const GROUP_SOUND: u8 = 3
+const AUTHENTICATE: u8 = 5
+const AUTHENTICATE_ACK: u8 = 6
+const PING: u8 = 7
+const KEEP_ALIVE: u8 = 8
+const CONNECTION_CHECK: u8 = 9
+const CONNECTION_CHECK_ACK: u8 = 10
+
+// --- payloads from a client ----------------------------------------------------------------------
+
+pub struct CreateGroup {
+    pub name: String
+    pub password: String?
+    pub kind: i16
+}
+
+pub struct JoinGroup {
+    pub group: Uuid
+    pub password: String?
+}
+
+fn whole<T>(r: Reader, v: own T) -> T ! Bad {
+    if r.left() != 0 { fail Bad {} }
+    return v
+}
+
+pub fn read_request_secret(data: List<u8>) -> i32 ! Bad {
+    var r = Reader.new(data.copy())
+    let v = try r.int()
+    return try whole(r, v)
+}
+
+/// Whether the client turned voice chat off.
+pub fn read_update_state(data: List<u8>) -> bool ! Bad {
+    var r = Reader.new(data.copy())
+    let v = try r.flag()
+    return try whole(r, v)
+}
+
+pub fn read_create_group(data: List<u8>) -> CreateGroup ! Bad {
+    var r = Reader.new(data.copy())
+    let name = try r.text(MAX_GROUP_NAME)
+    var password: String? = none
+    if try r.flag() { password = some(try r.text(MAX_GROUP_NAME)) }
+    let kind = try r.short()
+    return try whole(r, CreateGroup { name: name, password: password, kind: kind })
+}
+
+pub fn read_join_group(data: List<u8>) -> JoinGroup ! Bad {
+    var r = Reader.new(data.copy())
+    let group = try r.uuid()
+    var password: String? = none
+    if try r.flag() { password = some(try r.text(MAX_PASSWORD)) }
+    return try whole(r, JoinGroup { group: group, password: password })
+}
+
+// --- payloads to a client ------------------------------------------------------------------------
+
+pub struct SecretInfo {
+    pub key: List<u8>
+    pub port: i32
+    pub player: Uuid
+    pub codec: u8
+    pub mtu: i32
+    pub distance: f64
+    pub keep_alive_ms: i32
+    pub groups: bool
+    pub voice_host: String
+    pub recording: bool
+}
+
+pub fn secret(s: SecretInfo) -> List<u8> {
+    var w = Writer()
+    w.bytes(s.key)
+    w.int(s.port)
+    w.uuid(s.player)
+    w.byte(s.codec)
+    w.int(s.mtu)
+    w.double(s.distance)
+    w.int(s.keep_alive_ms)
+    w.flag(s.groups)
+    w.text(s.voice_host)
+    w.flag(s.recording)
+    return w.out.copy()
+}
+
+pub struct StateInfo {
+    pub player: Uuid
+    pub name: String
+    pub disabled: bool
+    pub disconnected: bool
+    pub group: Uuid?
+}
+
+fn put_state(w: mut Writer, s: StateInfo) {
+    w.flag(s.disabled)
+    w.flag(s.disconnected)
+    w.uuid(s.player)
+    w.text(s.name)
+    w.flag(s.group != none)
+    if let g = s.group { w.uuid(g) }
+}
+
+pub fn state(s: StateInfo) -> List<u8> {
+    var w = Writer()
+    put_state(mut w, s)
+    return w.out.copy()
+}
+
+pub fn states(all: List<StateInfo>) -> List<u8> {
+    var w = Writer()
+    w.int(i32.wrap(all.len()))
+    for s in all { put_state(mut w, s) }
+    return w.out.copy()
+}
+
+/// The payload of `remove_state` and `remove_group`.
+pub fn id_only(id: Uuid) -> List<u8> {
+    return id.to_bytes()
+}
+
+pub fn add_group(id: Uuid, name: String, password: bool, kind: i16) -> List<u8> {
+    var w = Writer()
+    w.uuid(id)
+    w.text(name)
+    w.flag(password)
+    w.flag(false) // persistent
+    w.flag(false) // hidden
+    w.short(kind)
+    return w.out.copy()
+}
+
+pub fn joined_group(group: Uuid?, wrong_password: bool) -> List<u8> {
+    var w = Writer()
+    w.flag(group != none)
+    if let g = group { w.uuid(g) }
+    w.flag(wrong_password)
+    return w.out.copy()
+}
+
+// --- voice packets -------------------------------------------------------------------------------
+
+/// A datagram as it arrived: whom it says it's from, and what's sealed in it.
+pub struct Envelope {
+    pub player: Uuid
+    pub sealed: List<u8>
+}
+
+pub fn read_envelope(data: List<u8>) -> Envelope ! Bad {
+    // The smallest is the magic byte, a UUID, a length, an IV, a type byte and a tag.
+    if data.len() < 47 or data[0] != MAGIC { fail Bad {} }
+    var r = Reader.new(data.copy())
+    _ = try r.byte()
+    let player = try r.uuid()
+    let sealed = try r.array(MAX_SEALED)
+    return Envelope { player: player, sealed: sealed }
+}
+
+pub struct Mic {
+    pub opus: List<u8>
+    pub sequence: i64
+    pub whispering: bool
+}
+
+pub enum FromClient {
+    Authenticate(Uuid, List<u8>)
+    ConnectionCheck
+    KeepAlive
+    Mic(Mic)
+    Pong
+}
+
+/// Opens what a client sealed with its key. A packet with another key, a changed byte or a type a
+/// client doesn't send is `Bad`.
+pub fn open(cipher: AesGcm, sealed: List<u8>) -> FromClient ! Bad {
+    if sealed.len() < IV_LEN + 17 { fail Bad {} }
+    let plain = cipher.decrypt(sealed[..IV_LEN].copy(), sealed[IV_LEN..].copy()) else fail Bad {}
+    var r = Reader.new(plain)
+    let kind = try r.byte()
+    if kind == MIC {
+        let opus = try r.array(MAX_OPUS)
+        let sequence = try r.long()
+        let whispering = try r.flag()
+        return FromClient.Mic(Mic { opus: opus, sequence: sequence, whispering: whispering })
+    }
+    if kind == AUTHENTICATE {
+        let player = try r.uuid()
+        return FromClient.Authenticate(player, try r.bytes(16))
+    }
+    if kind == CONNECTION_CHECK { return FromClient.ConnectionCheck }
+    if kind == KEEP_ALIVE { return FromClient.KeepAlive }
+    if kind == PING { return FromClient.Pong }
+    fail Bad {}
+}
+
+/// Seals a packet for a client. Each has a random IV, so the same key never seals two alike.
+pub fn seal(cipher: AesGcm, plain: List<u8>) -> List<u8> {
+    let iv = random_bytes(IV_LEN)
+    let sealed = cipher.encrypt(iv, plain)
+    var w = Writer()
+    w.byte(MAGIC)
+    w.varint(i32.wrap(iv.len() + sealed.len()))
+    w.bytes(iv)
+    w.bytes(sealed)
+    return w.out.copy()
+}
+
+pub fn authenticate_ack() -> List<u8> {
+    return [AUTHENTICATE_ACK]
+}
+
+pub fn connection_check_ack() -> List<u8> {
+    return [CONNECTION_CHECK_ACK]
+}
+
+pub fn keep_alive() -> List<u8> {
+    return [KEEP_ALIVE]
+}
+
+/// Sound that comes from where the speaker stands and fades over `distance` blocks.
+pub fn player_sound(speaker: Uuid, m: Mic, distance: f32) -> List<u8> {
+    var w = Writer()
+    w.byte(PLAYER_SOUND)
+    w.uuid(speaker) // the audio channel
+    w.uuid(speaker)
+    w.array(m.opus)
+    w.long(m.sequence)
+    w.float(distance)
+    w.byte(if m.whispering { 1 } else { 0 })
+    return w.out.copy()
+}
+
+/// Sound without a place, as group members hear each other.
+pub fn group_sound(speaker: Uuid, m: Mic) -> List<u8> {
+    var w = Writer()
+    w.byte(GROUP_SOUND)
+    w.uuid(speaker)
+    w.uuid(speaker)
+    w.array(m.opus)
+    w.long(m.sequence)
+    w.byte(0)
+    return w.out.copy()
+}

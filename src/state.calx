@@ -1,0 +1,188 @@
+/// What the plugin remembers between calls: who's online, their voice connection and the groups.
+///
+/// A native plugin's memory is emptied after each call, so this is stored as a session record, and
+/// read again for every batch of voice. It's packed as one byte array to keep that cheap.
+module src.state
+
+import src.wire.{Bad, Reader, Writer}
+import std.uuid.{Uuid}
+
+const LAYOUT: u8 = 1
+
+// How far a member's voice connection has come.
+/// No voice connection.
+pub const LINK_NONE: u8 = 0
+/// The client proved it has its key. It still has to show it gets our answers.
+pub const LINK_PROVEN: u8 = 1
+pub const LINK_UP: u8 = 2
+
+/// A player who's online, with or without the mod.
+pub struct Member {
+    pub id: Uuid
+    /// The server's handle for the player. A player who rejoins has another.
+    pub player: u64
+    pub name: String
+    /// The game connection, once the client asked for a key. 0 without the mod.
+    pub connection: u64 = 0
+    /// The voice key, or empty until one is sent.
+    pub key: List<u8> = List<u8>()
+    pub link: u8 = LINK_NONE
+    /// The listener's label for the address the client sends from.
+    pub peer: u64 = 0
+    pub heard_at: i64 = 0
+    /// The client turned voice chat off.
+    pub disabled: bool = false
+    pub group: Uuid? = none
+    pub may_speak: bool = false
+    pub may_listen: bool = false
+    pub muted: bool = false
+    pub broadcasting: bool = false
+    /// Until when another plugin has everyone hear the player, or 0.
+    pub on_air_until: i64 = 0
+    /// The permissions haven't been looked up yet.
+    pub fresh: bool = true
+    pub window_at: i64 = 0
+    pub window_count: i32 = 0
+    pub notified_at: i64 = 0
+    /// When to tell the player their mod's version doesn't fit, or 0.
+    pub outdated_at: i64 = 0
+    /// When to tell the player to rejoin, if they aren't connected again by then, or 0.
+    pub rejoin_at: i64 = 0
+}
+
+pub const GROUP_NORMAL: i16 = 0
+/// Members also talk to players nearby.
+pub const GROUP_OPEN: i16 = 1
+/// Members don't hear players nearby either.
+pub const GROUP_ISOLATED: i16 = 2
+
+pub struct Group {
+    pub id: Uuid
+    pub name: String
+    pub password: String?
+    pub kind: i16
+}
+
+pub struct Voice {
+    pub members: List<Member> = List<Member>()
+    pub groups: List<Group> = List<Group>()
+    /// The UDP listener's operation, or 0.
+    pub listener: u64 = 0
+    pub listening: bool = false
+    pub retry_at: i64 = 0
+    pub keep_alive_at: i64 = 0
+    pub warned_at: i64 = 0
+    /// The address the listener has, and the settings clients were told.
+    pub address: String = String()
+    pub told: String = String()
+    /// The last try to listen failed, and the log says so.
+    pub failed: bool = false
+}
+
+impl Voice {
+    pub fn by_player(self, player: u64) -> usize? {
+        return self.members.position(|m| m.player == player)
+    }
+
+    pub fn by_id(self, id: Uuid) -> usize? {
+        return self.members.position(|m| m.id == id)
+    }
+
+    pub fn group_at(self, id: Uuid) -> usize? {
+        return self.groups.position(|g| g.id == id)
+    }
+
+    pub fn pack(self) -> List<u8> {
+        var w = Writer()
+        w.byte(LAYOUT)
+        w.word(self.listener)
+        w.flag(self.listening)
+        w.long(self.retry_at)
+        w.long(self.keep_alive_at)
+        w.long(self.warned_at)
+        w.text(self.address)
+        w.text(self.told)
+        w.flag(self.failed)
+        w.varint(i32.wrap(self.members.len()))
+        for m in self.members {
+            w.uuid(m.id)
+            w.word(m.player)
+            w.text(m.name)
+            w.word(m.connection)
+            w.array(m.key)
+            w.byte(m.link)
+            w.word(m.peer)
+            w.long(m.heard_at)
+            w.byte(bits([m.disabled, m.may_speak, m.may_listen, m.muted, m.broadcasting, m.fresh, m.group != none]))
+            if let g = m.group { w.uuid(g) }
+            w.long(m.window_at)
+            w.int(m.window_count)
+            w.long(m.notified_at)
+            w.long(m.outdated_at)
+            w.long(m.rejoin_at)
+            w.long(m.on_air_until)
+        }
+        w.varint(i32.wrap(self.groups.len()))
+        for g in self.groups {
+            w.uuid(g.id)
+            w.text(g.name)
+            w.flag(g.password != none)
+            if let p = g.password { w.text(p) }
+            w.short(g.kind)
+        }
+        return w.out.copy()
+    }
+
+    pub fn unpack(data: own List<u8>) -> Voice ! Bad {
+        var r = Reader.new(data)
+        if (try r.byte()) != LAYOUT { fail Bad {} }
+        var v = Voice()
+        v.listener = u64.wrap(try r.long())
+        v.listening = try r.flag()
+        v.retry_at = try r.long()
+        v.keep_alive_at = try r.long()
+        v.warned_at = try r.long()
+        v.address = try r.text(4096)
+        v.told = try r.text(4096)
+        v.failed = try r.flag()
+        for _ in 0..(try r.varint()) {
+            var m = Member { id: try r.uuid(), player: u64.wrap(try r.long()), name: try r.text(256) }
+            m.connection = u64.wrap(try r.long())
+            m.key = try r.array(16)
+            m.link = try r.byte()
+            m.peer = u64.wrap(try r.long())
+            m.heard_at = try r.long()
+            let b = try r.byte()
+            m.disabled = b & 1 != 0
+            m.may_speak = b & 2 != 0
+            m.may_listen = b & 4 != 0
+            m.muted = b & 8 != 0
+            m.broadcasting = b & 16 != 0
+            m.fresh = b & 32 != 0
+            if b & 64 != 0 { m.group = some(try r.uuid()) }
+            m.window_at = try r.long()
+            m.window_count = try r.int()
+            m.notified_at = try r.long()
+            m.outdated_at = try r.long()
+            m.rejoin_at = try r.long()
+            m.on_air_until = try r.long()
+            v.members.push(m)
+        }
+        for _ in 0..(try r.varint()) {
+            let id = try r.uuid()
+            let name = try r.text(256)
+            var password: String? = none
+            if try r.flag() { password = some(try r.text(512)) }
+            v.groups.push(Group { id: id, name: name, password: password, kind: try r.short() })
+        }
+        return v
+    }
+}
+
+fn bits(flags: List<bool>) -> u8 {
+    var out: u32 = 0
+    for i in 0..flags.len() {
+        if flags[i] { out |= 1u32 << u32.wrap(i) }
+    }
+    return u8.wrap(out)
+}

@@ -1,0 +1,181 @@
+/// Minecraft's byte formats, as payloads and voice packets use them: big-endian numbers, VarInts
+/// and length-prefixed strings and byte arrays.
+///
+/// The reader takes untrusted input. It never panics and never allocates more than it was given:
+/// anything that doesn't read is `Bad`.
+module src.wire
+
+import std.uuid.{Uuid}
+
+/// The input isn't what it should be.
+pub struct Bad {}
+
+pub struct Reader {
+    data: List<u8>
+    pos: usize = 0
+}
+
+impl Reader {
+    pub fn new(data: own List<u8>) -> Reader {
+        return Reader { data: data }
+    }
+
+    pub fn left(self) -> usize {
+        return self.data.len() - self.pos
+    }
+
+    pub fn bytes(mut self, n: usize) -> List<u8> ! Bad {
+        if n > self.left() { fail Bad {} }
+        let at = self.pos
+        self.pos += n
+        return self.data[at..at + n].copy()
+    }
+
+    pub fn byte(mut self) -> u8 ! Bad {
+        if self.left() == 0 { fail Bad {} }
+        let b = self.data[self.pos]
+        self.pos += 1
+        return b
+    }
+
+    pub fn flag(mut self) -> bool ! Bad {
+        return (try self.byte()) != 0
+    }
+
+    fn big(mut self, n: usize) -> u64 ! Bad {
+        if n > self.left() { fail Bad {} }
+        var v: u64 = 0
+        for _ in 0..n {
+            v = v << 8 | u64(self.data[self.pos])
+            self.pos += 1
+        }
+        return v
+    }
+
+    pub fn short(mut self) -> i16 ! Bad {
+        return i16.wrap(try self.big(2))
+    }
+
+    pub fn int(mut self) -> i32 ! Bad {
+        return i32.wrap(try self.big(4))
+    }
+
+    pub fn long(mut self) -> i64 ! Bad {
+        return i64.wrap(try self.big(8))
+    }
+
+    pub fn double(mut self) -> f64 ! Bad {
+        return f64.from_bits(try self.big(8))
+    }
+
+    pub fn float(mut self) -> f32 ! Bad {
+        return f32.from_bits(u32.wrap(try self.big(4)))
+    }
+
+    pub fn uuid(mut self) -> Uuid ! Bad {
+        let high = try self.big(8)
+        let low = try self.big(8)
+        return Uuid.new(high, low)
+    }
+
+    pub fn varint(mut self) -> i32 ! Bad {
+        var v: u32 = 0
+        for i in 0u32..5 {
+            let b = try self.byte()
+            v |= u32.wrap(u64(b & 127) << u64(7 * i))
+            if b & 128 == 0 { return i32.wrap(v) }
+        }
+        fail Bad {}
+    }
+
+    /// A length-prefixed byte array of up to `max` bytes.
+    pub fn array(mut self, max: usize) -> List<u8> ! Bad {
+        let n = try self.varint()
+        if n < 0 or usize.wrap(n) > max { fail Bad {} }
+        return try self.bytes(usize.wrap(n))
+    }
+
+    /// A string of up to `max` UTF-16 units.
+    pub fn text(mut self, max: usize) -> String ! Bad {
+        let raw = try self.array(max * 3)
+        let s = String.from_utf8(raw) else fail Bad {}
+        if utf16_len(s) > max { fail Bad {} }
+        return s
+    }
+}
+
+/// How many UTF-16 units a string has, which is how Java counts its length.
+pub fn utf16_len(s: String) -> usize {
+    var n: usize = 0
+    for r in s.runes() {
+        n += if u32(r) > 0xffff { 2 } else { 1 }
+    }
+    return n
+}
+
+pub struct Writer {
+    pub out: List<u8> = List<u8>()
+}
+
+impl Writer {
+    pub fn byte(mut self, v: u8) {
+        self.out.push(v)
+    }
+
+    pub fn flag(mut self, v: bool) {
+        self.out.push(if v { 1 } else { 0 })
+    }
+
+    pub fn bytes(mut self, v: List<u8>) {
+        self.out.extend(v)
+    }
+
+    pub fn short(mut self, v: i16) {
+        let u = u32.wrap(v)
+        self.out.push(u8.wrap(u >> 8))
+        self.out.push(u8.wrap(u))
+    }
+
+    pub fn int(mut self, v: i32) {
+        let u = u32.wrap(v)
+        for shift in [24u32, 16, 8, 0] { self.out.push(u8.wrap(u >> shift)) }
+    }
+
+    pub fn long(mut self, v: i64) {
+        self.word(u64.wrap(v))
+    }
+
+    pub fn word(mut self, u: u64) {
+        for shift in [56u64, 48, 40, 32, 24, 16, 8, 0] { self.out.push(u8.wrap(u >> shift)) }
+    }
+
+    pub fn double(mut self, v: f64) {
+        self.word(v.to_bits())
+    }
+
+    pub fn float(mut self, v: f32) {
+        self.int(i32.wrap(v.to_bits()))
+    }
+
+    pub fn uuid(mut self, v: Uuid) {
+        self.bytes(v.to_bytes())
+    }
+
+    pub fn varint(mut self, v: i32) {
+        var u = u32.wrap(v)
+        while u >= 128 {
+            self.out.push(u8.wrap(u & 127) | 128)
+            u = u >> 7
+        }
+        self.out.push(u8.wrap(u))
+    }
+
+    pub fn array(mut self, v: List<u8>) {
+        self.varint(i32.wrap(v.len()))
+        self.out.extend(v)
+    }
+
+    pub fn text(mut self, v: String) {
+        self.array(v.to_bytes())
+    }
+}

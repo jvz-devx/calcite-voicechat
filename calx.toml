@@ -1,0 +1,8 @@
+[package]
+name = "voicechat"
+version = "0.1.0"
+description = "Unofficial Simple Voice Chat server for Calcite"
+allow_unsafe_modules = ["calcite.abi", "src.clock"]
+
+[dependencies]
+calcite = { path = "reference/calcite/plugins/sdk" }

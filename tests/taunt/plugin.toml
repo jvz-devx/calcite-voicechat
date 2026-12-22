@@ -1,0 +1,5 @@
+id = "taunt"
+name = "Taunt"
+version = "0.1.0"
+api_version = "1.7"
+capabilities = ["commands", "messaging"]

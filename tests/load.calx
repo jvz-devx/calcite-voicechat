@@ -1,0 +1,52 @@
+/// How long a tick's voice takes. Run with `calx run --release tests/load.calx`.
+module tests.load
+
+import src.clock.{Stopwatch}
+import src.state.{Voice}
+import src.voice
+import src.voice.{Outbox, Settings}
+import tests.voice.{crowd, datagram, mic, row}
+
+/// `speakers` of `players` each send `packets`; a listener is in reach of as many as `hears`.
+fn measure(name: str, players: u64, speakers: u64, packets: i64, hears: u64, on_air: bool) {
+    let made = crowd(players)
+    // Clusters of hears + 1 players, far from each other.
+    var places = row(players, 0.0)
+    for i in 0..places.len() { places[i].x = 1000.0 * f64.nearest(u64(i) / (hears + 1)) }
+    var times = List<u64>()
+    var unpacking = List<u64>()
+    var sent: usize = 0
+    var size: usize = 0
+    for round in 0i64..60 {
+        var v = made.copy()
+        if on_air { v.members[0].broadcasting = true }
+        var batch = List<(u64, List<u8>)>()
+        for p in 0i64..packets {
+            for n in 1..speakers + 1 { batch.push((1000 + n, datagram(n, v.members[usize.wrap(n - 1)].key, mic(p, false, 120)))) }
+        }
+        let stored = v.pack()
+        size = stored.len()
+        let watch = Stopwatch.start()
+        var got = Voice.unpack(stored)!
+        let read = watch.micros()
+        var out = Outbox()
+        voice.receive(mut got, batch, places, 5000 + round, Settings { budget_us: 1000000 }, mut out)
+        _ = got.pack()
+        times.push(watch.micros())
+        unpacking.push(read)
+        sent = out.datagrams.len()
+    }
+    times.sort()
+    unpacking.sort()
+    print("{name}: {sent} packets out, record {size} bytes, read {unpacking[30]} us, whole tick median {times[30]} us, worst {times[59]} us\n")
+}
+
+pub fn main() {
+    // A client sends 50 packets a second, so 2 or 3 a tick.
+    measure("20 speakers x 10 listeners, 3 packets", 22, 20, 3, 10, false)
+    measure("20 speakers x 10 listeners, 2 packets", 22, 20, 2, 10, false)
+    measure("20 speakers x 10 listeners, 100 online", 100, 20, 3, 10, false)
+    measure("1 broadcast to 100", 101, 1, 3, 100, true)
+    measure("full batch of 256, 10 listeners", 88, 85, 3, 10, false)
+    measure("50 speakers in one crowd of 50", 50, 50, 3, 49, false)
+}

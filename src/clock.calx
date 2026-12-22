@@ -1,0 +1,19 @@
+/// The thread's CPU clock, which the host's tick budget counts too. Reading it is the plugin's only
+/// `unsafe`.
+module src.clock
+
+import std.time.{ThreadClock}
+
+pub struct Stopwatch {
+    began: ThreadClock
+}
+
+impl Stopwatch {
+    pub fn start() -> Stopwatch {
+        return Stopwatch { began: unsafe { ThreadClock.now() } }
+    }
+
+    pub fn micros(self) -> u64 {
+        return (unsafe { ThreadClock.now() }).nanos_since(self.began) / 1000
+    }
+}

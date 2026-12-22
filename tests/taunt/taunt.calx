@@ -1,0 +1,38 @@
+/// A plugin that calls the voice chat's service from a region, for tests/server.py.
+import calcite.{AbiError, GlobalCtx, LOG_LEVEL_INFO, Player, RegionCtx}
+import calcite.attrs.{command, message, plugin, service_fn}
+import calcite.kit.{Delivery, Source, Text, To}
+
+@plugin(id: "taunt", name: "Taunt", version: "0.1.0", api: "1.7")
+pub struct Taunt {
+    run: Run
+    command: TauntCommand
+}
+
+@service_fn(service: "voicechat.broadcast", version: "1.0.0", index: 0, answer: "bool")
+pub struct Start {
+    pub most: u64
+    pub least: u64
+    pub ticks: i32
+}
+
+@message(region: "on_run")
+pub struct Run {
+    pub player: u64
+    pub ticks: i32
+}
+
+fn on_run(ctx: RegionCtx, m: Run) ! AbiError {
+    let id = try ctx.player_uuid(Player { raw: m.player })
+    let voice = try Start.lookup(ctx, String("voicechat"))
+    let heard = try Start { most: id.most, least: id.least, ticks: m.ticks }.call(ctx, voice)
+    try ctx.log(LOG_LEVEL_INFO, "taunt {m.ticks}: {heard}")
+}
+
+@command("taunt")
+pub fn taunt_command(ctx: GlobalCtx, src: Source, ticks: i32) -> Text ! Text {
+    let p = src.player() else fail Text.plain("Only players can taunt.")
+    let run = Run { player: p.raw, ticks: ticks }
+    if let err(e) = run.send(ctx, To.Player(p), Delivery {}) { fail Text.plain(e.name()) }
+    return Text.plain("ok")
+}

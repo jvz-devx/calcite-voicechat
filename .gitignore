@@ -1,0 +1,5 @@
+reference/
+dist/
+build/
+*.so
+__pycache__/

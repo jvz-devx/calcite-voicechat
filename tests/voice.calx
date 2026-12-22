@@ -1,0 +1,431 @@
+/// The voice server against made-up clients, without Calcite.
+module tests.voice
+
+import src.protocol_v20 as proto
+import src.protocol_v20.{CreateGroup, JoinGroup}
+import src.state.{GROUP_ISOLATED, GROUP_NORMAL, GROUP_OPEN, LINK_NONE, LINK_PROVEN, LINK_UP, Voice}
+import src.voice
+import src.voice.{Outbox, Place, Settings}
+import src.wire.{Reader, Writer}
+import std.crypto.{AesGcm}
+import std.uuid.{Uuid}
+
+pub fn id_of(n: u64) -> Uuid {
+    return Uuid.new(0x1000, n)
+}
+
+/// What a client sends, sealed with `key` and claiming to be player `n`.
+pub fn datagram(n: u64, key: List<u8>, plain: List<u8>) -> List<u8> {
+    let sealed = proto.seal(AesGcm.new(key), plain)
+    // The server's envelope, with the UUID after the magic byte.
+    var w = Writer()
+    w.byte(0xff)
+    w.uuid(id_of(n))
+    w.bytes(sealed[1..].copy())
+    return w.out.copy()
+}
+
+pub fn auth(n: u64, key: List<u8>) -> List<u8> {
+    var w = Writer()
+    w.byte(5)
+    w.uuid(id_of(n))
+    w.bytes(key)
+    return w.out.copy()
+}
+
+pub fn mic(sequence: i64, whispering: bool, size: usize = 80) -> List<u8> {
+    var w = Writer()
+    w.byte(1)
+    var opus = List<u8>()
+    for i in 0..size { opus.push(u8.wrap(i)) }
+    w.array(opus)
+    w.long(sequence)
+    w.flag(whispering)
+    return w.out.copy()
+}
+
+/// `count` players, all connected.
+pub fn crowd(count: u64) -> Voice {
+    var v = Voice()
+    var out = Outbox()
+    let s = Settings()
+    voice.listening(mut v, s, mut out)
+    for n in 1..count + 1 {
+        voice.join(mut v, id_of(n), n, "P{n}", mut out)
+        let at = v.members.len() - 1
+        voice.allow(mut v, at, true, true, true, false, mut out)
+        voice.request_secret(mut v, at, 100 + n, 20, 1, s, mut out)
+        let key = v.members[at].key.copy()
+        voice.receive(mut v, [(1000 + n, datagram(n, key, auth(n, key))), (1000 + n, datagram(n, key, [9]))], List<Place>(), 1, s, mut out)
+        assert(v.members[at].link == LINK_UP)
+    }
+    return v
+}
+
+/// The players in a line, `apart` blocks from each other.
+pub fn row(count: u64, apart: f64) -> List<Place> {
+    var places = List<Place>()
+    for n in 1..count + 1 { places.push(Place { player: n, world: 1, x: apart * f64.nearest(n), y: 64.0, z: 0.0 }) }
+    return places
+}
+
+fn say(v: mut Voice, places: List<Place>, n: u64, whispering: bool = false, now: i64 = 50) -> Outbox {
+    var out = Outbox()
+    let key = v.members[v.by_id(id_of(n))!].key.copy()
+    voice.receive(mut v, [(1000 + n, datagram(n, key, mic(7, whispering)))], places, now, Settings(), mut out)
+    return out
+}
+
+/// Who got sound, and of which type, as "player:type".
+fn heard(v: Voice, out: Outbox) -> String {
+    var all = String()
+    for d in out.datagrams {
+        let m = v.members[v.members.position(|m| m.peer == d.peer)!].copy()
+        all = "{all} {m.player}:{unseal(m.key, d.data)[0]}"
+    }
+    return all.trim()
+}
+
+fn unseal(key: List<u8>, data: List<u8>) -> List<u8> {
+    var r = Reader.new(data.copy())
+    assert(r.byte()! == 0xff)
+    let sealed = r.array(4096)!
+    assert(r.left() == 0)
+    return AesGcm.new(key).decrypt(sealed[..12].copy(), sealed[12..].copy())!
+}
+
+@test
+fn hears_who_is_near() {
+    var v = crowd(4)
+    var places = row(4, 24.0)
+    // 24 and 48 blocks away hear it, 72 doesn't.
+    let out = say(mut v, places, 1)
+    assert(heard(v, out) == "2:2 3:2")
+    var r = Reader.new(unseal(v.members[1].key, out.datagrams[0].data))
+    assert(r.byte()! == 2)
+    assert(r.uuid()! == id_of(1))
+    assert(r.uuid()! == id_of(1))
+    assert(r.array(1275)!.len() == 80)
+    assert(r.long()! == 7)
+    assert(r.float()! == 48.0)
+    assert(r.byte()! == 0)
+    assert(r.left() == 0)
+    places[1].world = 2
+    assert(heard(v, say(mut v, places, 1)) == "3:2")
+}
+
+@test
+fn whispers_reach_half_as_far() {
+    var v = crowd(3)
+    let places = row(3, 24.0)
+    let out = say(mut v, places, 1, true)
+    assert(heard(v, out) == "2:2")
+    var r = Reader.new(unseal(v.members[1].key, out.datagrams[0].data))
+    _ = r.bytes(33)!
+    _ = r.array(1275)!
+    _ = r.long()!
+    assert(r.float()! == 24.0)
+    assert(r.byte()! == 1)
+}
+
+@test
+fn end_of_speech_is_passed_on() {
+    var v = crowd(2)
+    let places = row(2, 5.0)
+    var out = Outbox()
+    let key = v.members[0].key.copy()
+    voice.receive(mut v, [(1001u64, datagram(1, key, mic(8, false, 0)))], places, 50, Settings(), mut out)
+    assert(heard(v, out) == "2:2")
+}
+
+fn make_group(v: mut Voice, at: usize, kind: i16, password: String? = none) -> Uuid {
+    var out = Outbox()
+    voice.create_group(mut v, at, CreateGroup { name: String("Group"), password: password.copy(), kind: kind }, mut out)
+    return v.members[at].group!
+}
+
+fn enter(v: mut Voice, at: usize, group: Uuid, password: String? = none) -> Outbox {
+    var out = Outbox()
+    voice.join_group(mut v, at, JoinGroup { group: group, password: password.copy() }, mut out)
+    return out
+}
+
+@test
+fn groups_hear_each_other_anywhere() {
+    // 1 and 4 are in a group, 2 and 3 stand next to 1.
+    for (kind, from_member, from_outside) in [(GROUP_NORMAL, "4:3", "1:2 3:2"), (GROUP_OPEN, "2:2 3:2 4:3", "1:2 3:2"), (GROUP_ISOLATED, "4:3", "3:2")] {
+        var v = crowd(4)
+        var places = row(4, 5.0)
+        places[3].x = 5000.0
+        let g = make_group(mut v, 0, kind)
+        _ = enter(mut v, 3, g)
+        assert(heard(v, say(mut v, places, 1)) == from_member)
+        assert(heard(v, say(mut v, places, 2)) == from_outside)
+    }
+}
+
+@test
+fn group_passwords_are_checked() {
+    var v = crowd(2)
+    let g = make_group(mut v, 0, GROUP_NORMAL, some(String("secret")))
+    let wrong_ones: List<String?> = [none, some(String("Secret")), some(String(""))]
+    for wrong in wrong_ones {
+        let out = enter(mut v, 1, g, wrong)
+        assert(v.members[1].group == none)
+        assert(out.payloads.len() == 1)
+        assert(out.payloads[0].channel == proto.JOINED_GROUP)
+        assert(out.payloads[0].data == [0, 1])
+    }
+    _ = enter(mut v, 1, g, some(String("secret")))
+    assert(v.members[1].group == some(g))
+}
+
+@test
+fn empty_groups_go() {
+    var v = crowd(2)
+    let g = make_group(mut v, 0, GROUP_NORMAL)
+    _ = enter(mut v, 1, g)
+    var out = Outbox()
+    voice.leave_group(mut v, 0, mut out)
+    assert(v.groups.len() == 1)
+    var online = Set<u64>()
+    online.insert(1)
+    voice.leave(mut v, online, mut out)
+    assert(v.groups.is_empty())
+    assert(v.members.len() == 1)
+    assert(out.payloads[out.payloads.len() - 1].channel == proto.REMOVE_GROUP)
+}
+
+@test
+fn bad_group_names_are_refused() {
+    for name in ["a", "Mijn groep", "ééé", "abcdefghijklmnopqrstuvwx"] { assert(voice.good_name(String(name))) }
+    for name in ["", " a", "a\nb", "a\u{202e}b", "a\u{200b}", "abcdefghijklmnopqrstuvwxy", "a\u{0}"] { assert(not voice.good_name(String(name))) }
+}
+
+@test
+fn muted_players_are_not_heard() {
+    var v = crowd(2)
+    let places = row(2, 5.0)
+    var out = Outbox()
+    voice.allow(mut v, 0, true, true, true, true, mut out)
+    let first = say(mut v, places, 1)
+    assert(first.datagrams.is_empty())
+    assert(first.notices.len() == 1)
+    assert(first.notices[0].player == 1)
+    assert(say(mut v, places, 1, false, 100).notices.is_empty())
+    assert(say(mut v, places, 1, false, 40000).notices.len() == 1)
+    assert(heard(v, say(mut v, places, 2)) == "1:2")
+}
+
+@test
+fn permissions_hold() {
+    var v = crowd(3)
+    let places = row(3, 5.0)
+    var out = Outbox()
+    voice.allow(mut v, 0, false, true, false, false, mut out)
+    assert(say(mut v, places, 1).datagrams.is_empty())
+    voice.allow(mut v, 1, true, false, false, false, mut out)
+    assert(heard(v, say(mut v, places, 3)) == "1:2")
+}
+
+@test
+fn broadcasts_reach_everyone() {
+    var v = crowd(3)
+    var places = row(3, 1000.0)
+    places[2].world = 2
+    v.members[0].broadcasting = true
+    assert(heard(v, say(mut v, places, 1)) == "2:3 3:3")
+    // Someone who turned voice chat off hears nothing.
+    var out = Outbox()
+    voice.update_state(mut v, 1, true, mut out)
+    assert(heard(v, say(mut v, places, 1)) == "3:3")
+    // Losing the permission ends the broadcast.
+    voice.allow(mut v, 0, true, true, false, false, mut out)
+    assert(say(mut v, places, 1).datagrams.is_empty())
+}
+
+@test
+fn another_plugin_puts_a_player_on_air() {
+    var v = crowd(2)
+    let places = row(2, 1000.0)
+    var out = Outbox()
+    // Without the permission to broadcast, which is for the command.
+    voice.allow(mut v, 0, true, true, false, false, mut out)
+    voice.put_on_air(mut v, id_of(1), 100, 1000, mut out)
+    assert(heard(v, say(mut v, places, 1, false, 5999)) == "2:3")
+    assert(say(mut v, places, 1, false, 6000).datagrams.is_empty())
+    // A new time replaces the old one, and 0 ends it.
+    voice.put_on_air(mut v, id_of(1), 200, 7000, mut out)
+    voice.put_on_air(mut v, id_of(1), 20, 7000, mut out)
+    assert(say(mut v, places, 1, false, 8000).datagrams.is_empty())
+    voice.put_on_air(mut v, id_of(1), 200, 9000, mut out)
+    voice.put_on_air(mut v, id_of(1), 0, 9000, mut out)
+    assert(say(mut v, places, 1, false, 9001).datagrams.is_empty())
+    voice.put_on_air(mut v, id_of(9), 200, 9000, mut out)
+
+    assert(voice.can_be_heard(v, id_of(1)) and not voice.can_be_heard(v, id_of(9)))
+    voice.put_on_air(mut v, id_of(1), 200, 9000, mut out)
+    voice.allow(mut v, 0, true, true, false, true, mut out)
+    assert(not voice.can_be_heard(v, id_of(1)))
+    assert(say(mut v, places, 1, false, 9002).datagrams.is_empty())
+    voice.update_state(mut v, 1, true, mut out)
+    assert(not voice.can_be_heard(v, id_of(2)))
+}
+
+@test
+fn another_version_gets_no_key() {
+    var v = Voice()
+    var out = Outbox()
+    voice.join(mut v, id_of(1), 1, String("P1"), mut out)
+    voice.request_secret(mut v, 0, 101, 21, 1000, Settings(), mut out)
+    assert(out.payloads.is_empty())
+    voice.tell_problems(mut v, 2000, mut out)
+    assert(out.notices.is_empty())
+    voice.tell_problems(mut v, 3000, mut out)
+    voice.tell_problems(mut v, 4000, mut out)
+    assert(out.notices.len() == 1)
+}
+
+@test
+fn keys_wait_for_the_listener() {
+    var v = Voice()
+    var out = Outbox()
+    voice.join(mut v, id_of(1), 1, String("P1"), mut out)
+    voice.request_secret(mut v, 0, 101, 20, 1, Settings(), mut out)
+    assert(out.payloads.len() == 1)
+    assert(out.payloads[0].channel == proto.STATES)
+    voice.listening(mut v, Settings(), mut out)
+    assert(out.payloads[1].channel == proto.SECRET)
+    assert(v.members[0].key.len() == 16)
+}
+
+@test
+fn impostors_are_ignored() {
+    var v = crowd(3)
+    let places = row(3, 5.0)
+    let key1 = v.members[0].key.copy()
+    let key2 = v.members[1].key.copy()
+    let good = datagram(1, key1, mic(1, false))
+    var changed = good.copy()
+    changed[40] = changed[40] ^ 1
+    var short = good.copy()
+    _ = short.pop()
+    var tests: List<(u64, List<u8>)> = [
+        (1002u64, good.copy()), // another address
+        (1001u64, datagram(1, key2, mic(1, false))), // another player's key
+        (1001u64, datagram(9, key1, mic(1, false))), // nobody's UUID
+        (1001u64, changed),
+        (1001u64, short),
+        (1002u64, datagram(1, key1, auth(1, key1))), // a copied sign-in can't move a live link
+        (1001u64, datagram(1, key1, auth(2, key1))),
+        (1001u64, datagram(1, key1, [77])),
+        (1001u64, List<u8>()),
+        (1001u64, [0xffu8]),
+    ]
+    let now = v.members[0].heard_at
+    for t in tests {
+        var out = Outbox()
+        voice.receive(mut v, [t.copy()], places, 90, Settings(), mut out)
+        assert(out.datagrams.is_empty())
+    }
+    assert(v.members[0].peer == 1001)
+    assert(v.members[0].heard_at == now)
+    // A bad packet doesn't take the good ones after it along.
+    var out = Outbox()
+    tests.push((1001u64, good))
+    voice.receive(mut v, tests, places, 90, Settings(), mut out)
+    assert(heard(v, out) == "2:2 3:2")
+}
+
+@test
+fn sound_needs_the_whole_handshake() {
+    var v = crowd(2)
+    let places = row(2, 5.0)
+    var out = Outbox()
+    voice.request_secret(mut v, 0, 101, 20, 1, Settings(), mut out)
+    let key = v.members[0].key.copy()
+    assert(v.members[0].link == LINK_NONE)
+    out = Outbox()
+    voice.receive(mut v, [(1001u64, datagram(1, key, mic(1, false)))], places, 50, Settings(), mut out)
+    assert(out.datagrams.is_empty())
+    voice.receive(mut v, [(1001u64, datagram(1, key, auth(1, key))), (1001u64, datagram(1, key, mic(1, false)))], places, 50, Settings(), mut out)
+    assert(v.members[0].link == LINK_PROVEN)
+    assert(out.datagrams.len() == 1)
+}
+
+@test
+fn silent_clients_get_a_new_key() {
+    var v = crowd(1)
+    let key = v.members[0].key.copy()
+    var out = Outbox()
+    voice.keep_alive(mut v, 1000, Settings(), mut out)
+    assert(out.datagrams.len() == 1)
+    voice.keep_alive(mut v, 1500, Settings(), mut out)
+    assert(out.datagrams.len() == 1)
+    voice.keep_alive(mut v, 10001, Settings(), mut out)
+    assert(out.datagrams.len() == 1)
+    assert(v.members[0].link == LINK_NONE)
+    assert(v.members[0].key != key)
+    assert(out.payloads[0].channel == proto.SECRET)
+    assert(out.payloads[1].channel == proto.STATE)
+}
+
+@test
+fn floods_are_cut_off() {
+    var v = crowd(2)
+    let places = row(2, 5.0)
+    var batch = List<(u64, List<u8>)>()
+    let key = v.members[0].key.copy()
+    for i in 0i64..150 { batch.push((1001u64, datagram(1, key, mic(i, false)))) }
+    var out = Outbox()
+    voice.receive(mut v, batch, places, 5000, Settings { budget_us: 1000000 }, mut out)
+    assert(out.datagrams.len() == 100)
+}
+
+@test
+fn the_time_limit_holds() {
+    var v = crowd(2)
+    let places = row(2, 5.0)
+    var batch = List<(u64, List<u8>)>()
+    let key = v.members[0].key.copy()
+    for i in 0i64..90 { batch.push((1001u64, datagram(1, key, mic(i, false)))) }
+    var out = Outbox()
+    voice.receive(mut v, batch, places, 5000, Settings { budget_us: 0 }, mut out)
+    assert(out.dropped > 0)
+    assert(out.datagrams.len() < 90)
+}
+
+@test
+fn the_state_reads_back() {
+    var v = crowd(3)
+    _ = make_group(mut v, 0, GROUP_OPEN, some(String("wachtwoord")))
+    v.members[1].muted = true
+    v.members[2].notified_at = -5
+    v.listener = 0xf000000000000001
+    let data = v.pack()
+    let back = Voice.unpack(data.copy())!
+    assert(back.pack() == data)
+    assert(back.members[0].group == v.members[0].group)
+    assert(back.members[1].muted)
+    assert(back.listener == v.listener)
+    for n in 0..data.len() { if let ok(_) = Voice.unpack(data[..n].copy()) { panic("read a cut-off state") } }
+}
+
+@test
+fn members_outlive_a_hot_restart() {
+    var v = crowd(2)
+    _ = make_group(mut v, 0, GROUP_NORMAL)
+    let key = v.members[0].key.copy()
+    var out = Outbox()
+    voice.moved(mut v, 0, 77, 177, 1000, Settings(), mut out)
+    assert(v.members[0].key != key and v.members[0].link == LINK_NONE and v.members[0].group != none)
+    assert(out.payloads[0].connection == 177 and out.payloads[0].channel == proto.SECRET)
+    voice.tell_problems(mut v, 15000, mut out)
+    assert(out.notices.is_empty())
+    voice.tell_problems(mut v, 16000, mut out)
+    voice.tell_problems(mut v, 17000, mut out)
+    assert(out.notices.len() == 1)
+    // A client that asks for a key itself is new, and in no group.
+    voice.request_secret(mut v, 0, 177, 20, 1, Settings(), mut out)
+    assert(v.members[0].group == none and v.groups.is_empty())
+}

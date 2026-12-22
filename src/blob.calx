@@ -1,0 +1,20 @@
+/// Bytes in a record or a message, as one NBT byte array. The SDK stores a `List<u8>` as a list
+/// of single tags, which is far slower.
+module src.blob
+
+import calcite.kit.{Nbt, bytes_of, signed}
+import std.nbt.{Tag}
+
+pub struct Blob {
+    pub bytes: List<u8> = List<u8>()
+}
+
+impl Nbt for Blob {
+    fn to_nbt(self) -> Tag {
+        return Tag.ByteArray(signed(self.bytes))
+    }
+
+    fn from_nbt(tag: Tag) -> Blob ! String {
+        return Blob { bytes: try bytes_of(tag) }
+    }
+}

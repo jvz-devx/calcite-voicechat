@@ -1,0 +1,457 @@
+/// The voice server itself, apart from Calcite: it takes what players sent and where they are, and
+/// gives what to send. The plugin's handlers in `voicechat.calx` do the host calls around it.
+module src.voice
+
+import src.clock.{Stopwatch}
+import src.protocol_v20 as proto
+import src.protocol_v20.{FromClient, Mic, SecretInfo, StateInfo}
+import src.state.{GROUP_ISOLATED, GROUP_NORMAL, GROUP_OPEN, Group, LINK_NONE, LINK_PROVEN, LINK_UP, Member, Voice}
+import std.crypto.{AesGcm, compare_digest, random_bytes}
+import std.uuid.{Uuid}
+
+pub struct Settings {
+    pub port: i32 = 24454
+    pub voice_host: String = ""
+    pub distance: f64 = 48.0
+    pub whisper_distance: f64 = 24.0
+    pub codec: u8 = 0
+    pub mtu: i32 = 1275
+    pub keep_alive_ms: i32 = 1000
+    pub groups: bool = true
+    pub recording: bool = true
+    /// The CPU time one tick's voice may take before the rest of it is dropped.
+    pub budget_us: u64 = 6000
+}
+
+/// Where a player is.
+pub struct Place {
+    pub player: u64
+    pub world: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub struct Payload {
+    pub connection: u64
+    pub channel: str
+    pub data: List<u8>
+}
+
+pub struct Datagram {
+    pub peer: u64
+    pub data: List<u8>
+}
+
+/// A line for a player, above their hotbar or in the chat.
+pub struct Notice {
+    pub player: u64
+    pub text: String
+    pub in_chat: bool = false
+}
+
+/// What a call wants done, in order.
+pub struct Outbox {
+    pub payloads: List<Payload> = List<Payload>()
+    pub datagrams: List<Datagram> = List<Datagram>()
+    pub notices: List<Notice> = List<Notice>()
+    /// Voice packets not handled, as the tick's time was up.
+    pub dropped: i32 = 0
+    /// The voice changed, so it must be stored.
+    pub changed: bool = false
+}
+
+// A client sends 50 voice packets a second, and a few more to keep its connection.
+const MAX_PER_SECOND: i32 = 100
+const NOTICE_EVERY_MS: i64 = 30000
+// A message to a player who's still joining gets lost, and clients ask for a key right then.
+const JOIN_MS: i64 = 2000
+// How long a client gets to connect again after a hot restart. Calcite forgets which channels it
+// has then, so without a rejoin the new key never reaches it.
+const REJOIN_MS: i64 = 15000
+const SILENT_KEEP_ALIVES: i64 = 10
+const TICK_MS: i64 = 50
+
+fn state_of(m: Member) -> StateInfo {
+    return StateInfo { player: m.id, name: m.name.copy(), disabled: m.disabled, disconnected: m.link != LINK_UP, group: m.group }
+}
+
+fn to_all(v: Voice, channel: str, data: List<u8>, out: mut Outbox) {
+    for m in v.members {
+        if m.connection != 0 { out.payloads.push(Payload { connection: m.connection, channel: channel, data: data.copy() }) }
+    }
+}
+
+fn share_state(v: Voice, at: usize, out: mut Outbox) {
+    to_all(v, proto.STATE, proto.state(state_of(v.members[at])), mut out)
+}
+
+// --- who's here ----------------------------------------------------------------------------------
+
+/// Takes out members who left.
+pub fn leave(v: mut Voice, online: Set<u64>, out: mut Outbox) {
+    var gone = List<Uuid>()
+    for m in v.members {
+        if not online.contains(m.player) { gone.push(m.id) }
+    }
+    if gone.is_empty() { return }
+    out.changed = true
+    v.members.retain(|m| online.contains(m.player))
+    for id in gone { to_all(v, proto.REMOVE_STATE, proto.id_only(id), mut out) }
+    drop_empty_groups(mut v, mut out)
+}
+
+/// Adds a player who joined.
+pub fn join(v: mut Voice, id: Uuid, player: u64, name: String, out: mut Outbox) {
+    v.members.push(Member { id: id, player: player, name: name.copy() })
+    out.changed = true
+    share_state(v, v.members.len() - 1, mut out)
+}
+
+/// Goes on with a member under a new handle. A hot restart gives everyone one, and their clients
+/// don't ask for a key again, so they're sent one. A player who quickly left and came back has a
+/// new handle too, but their client does ask.
+pub fn moved(v: mut Voice, at: usize, player: u64, connection: u64, now: i64, s: Settings, out: mut Outbox) {
+    v.members[at].player = player
+    out.changed = true
+    if v.members[at].connection == 0 { return }
+    v.members[at].connection = connection
+    v.members[at].rejoin_at = now + REJOIN_MS
+    if v.listening { send_secret(mut v, at, s, mut out) }
+}
+
+/// The client with the mod asks for a key. One of another version gets none.
+pub fn request_secret(v: mut Voice, at: usize, connection: u64, version: i32, now: i64, s: Settings, out: mut Outbox) {
+    if version != proto.COMPATIBILITY {
+        v.members[at].outdated_at = now + JOIN_MS
+        out.changed = true
+        return
+    }
+    out.changed = true
+    let was_up = v.members[at].link == LINK_UP
+    // Clients ask as they join, when they know of no group.
+    if v.members[at].group != none {
+        v.members[at].group = none
+        share_state(v, at, mut out)
+        drop_empty_groups(mut v, mut out)
+    }
+    v.members[at].rejoin_at = 0
+    v.members[at].connection = connection
+    v.members[at].key = List<u8>()
+    v.members[at].link = LINK_NONE
+    var all = List<StateInfo>()
+    for m in v.members { all.push(state_of(m)) }
+    out.payloads.push(Payload { connection: connection, channel: proto.STATES, data: proto.states(all) })
+    for g in v.groups {
+        out.payloads.push(Payload { connection: connection, channel: proto.ADD_GROUP, data: proto.add_group(g.id, g.name, g.password != none, g.kind) })
+    }
+    if was_up { share_state(v, at, mut out) }
+    // Without a listener the key waits until there is one.
+    if v.listening { send_secret(mut v, at, s, mut out) }
+}
+
+/// Tells players in the chat what keeps their voice chat from working.
+pub fn tell_problems(v: mut Voice, now: i64, out: mut Outbox) {
+    for at in 0..v.members.len() {
+        let m = v.members[at].copy()
+        if m.outdated_at != 0 and now >= m.outdated_at {
+            v.members[at].outdated_at = 0
+            say(m.player, "Your Simple Voice Chat version doesn't work here. This server needs a 2.6 version for Minecraft 26.4.1.", mut out)
+        }
+        if m.rejoin_at != 0 and (now >= m.rejoin_at or m.link == LINK_UP) {
+            v.members[at].rejoin_at = 0
+            out.changed = true
+            if m.link != LINK_UP { say(m.player, "The server restarted. Rejoin to get voice chat back.", mut out) }
+        }
+    }
+}
+
+fn say(player: u64, text: str, out: mut Outbox) {
+    out.changed = true
+    out.notices.push(Notice { player: player, text: String(text), in_chat: true })
+}
+
+fn send_secret(v: mut Voice, at: usize, s: Settings, out: mut Outbox) {
+    let was_up = v.members[at].link == LINK_UP
+    let key = random_bytes(16)
+    v.members[at].key = key.copy()
+    v.members[at].link = LINK_NONE
+    v.members[at].peer = 0
+    out.changed = true
+    let info = SecretInfo {
+        key: key, port: s.port, player: v.members[at].id, codec: s.codec, mtu: s.mtu, distance: s.distance,
+        keep_alive_ms: s.keep_alive_ms, groups: s.groups, voice_host: s.voice_host.copy(), recording: s.recording,
+    }
+    out.payloads.push(Payload { connection: v.members[at].connection, channel: proto.SECRET, data: proto.secret(info) })
+    if was_up { share_state(v, at, mut out) }
+}
+
+/// The listener is open, so everyone with the mod gets a new key and connects to it.
+pub fn listening(v: mut Voice, s: Settings, out: mut Outbox) {
+    v.listening = true
+    out.changed = true
+    for at in 0..v.members.len() {
+        if v.members[at].connection != 0 { send_secret(mut v, at, s, mut out) }
+    }
+}
+
+/// Sends keep-alives when they're due, and a new key to clients that went silent.
+pub fn keep_alive(v: mut Voice, now: i64, s: Settings, out: mut Outbox) {
+    if not v.listening or now < v.keep_alive_at { return }
+    v.keep_alive_at = now + i64(s.keep_alive_ms)
+    out.changed = true
+    let silent = i64(s.keep_alive_ms) * SILENT_KEEP_ALIVES
+    for at in 0..v.members.len() {
+        if v.members[at].link != LINK_UP { continue }
+        if now - v.members[at].heard_at >= silent {
+            send_secret(mut v, at, s, mut out)
+            continue
+        }
+        let m = v.members[at].copy()
+        out.datagrams.push(Datagram { peer: m.peer, data: proto.seal(AesGcm.new(m.key), proto.keep_alive()) })
+    }
+}
+
+/// The client turned voice chat on or off.
+pub fn update_state(v: mut Voice, at: usize, disabled: bool, out: mut Outbox) {
+    if v.members[at].disabled == disabled { return }
+    v.members[at].disabled = disabled
+    out.changed = true
+    share_state(v, at, mut out)
+}
+
+/// Sets what a member may do, as the permissions and the mute list have it now.
+pub fn allow(v: mut Voice, at: usize, can_speak: bool, can_listen: bool, can_broadcast: bool, muted: bool, out: mut Outbox) {
+    let m = v.members[at].copy()
+    let on_air = m.broadcasting and can_broadcast
+    if not m.fresh and m.may_speak == can_speak and m.may_listen == can_listen and m.muted == muted and m.broadcasting == on_air { return }
+    v.members[at].fresh = false
+    v.members[at].may_speak = can_speak
+    v.members[at].may_listen = can_listen
+    v.members[at].muted = muted
+    v.members[at].broadcasting = on_air
+    out.changed = true
+}
+
+/// Whether others can hear the player: they're connected, and nothing keeps them silent.
+pub fn can_be_heard(v: Voice, id: Uuid) -> bool {
+    let at = v.by_id(id) else return false
+    let m = v.members[at].copy()
+    return m.link == LINK_UP and not m.disabled and m.may_speak and not m.muted
+}
+
+/// Has everyone hear the player for `ticks` ticks from now, whatever was left of an earlier time.
+/// None or fewer ends it.
+pub fn put_on_air(v: mut Voice, id: Uuid, ticks: i32, now: i64, out: mut Outbox) {
+    let at = v.by_id(id) else return
+    v.members[at].on_air_until = if ticks > 0 { now + i64(ticks) * TICK_MS } else { 0 }
+    out.changed = true
+}
+
+// --- groups --------------------------------------------------------------------------------------
+
+/// Whether a group may have this name or password: 1 to 24 characters, none a control character,
+/// and no space at the start.
+pub fn good_name(name: String) -> bool {
+    var n = 0
+    for r in name.runes() {
+        let c = u32(r)
+        if hidden(c) { return false }
+        if n == 0 and (c == 0x20 or c == 0xa0 or (c >= 0x2000 and c <= 0x200a) or c == 0x3000) { return false }
+        n += if c > 0xffff { 2 } else { 1 }
+    }
+    return n >= 1 and n <= i32.wrap(proto.MAX_GROUP_NAME)
+}
+
+// Control and formatting characters, which could hide or reorder text on other players' screens.
+fn hidden(c: u32) -> bool {
+    return c < 0x20 or (c >= 0x7f and c < 0xa0) or c == 0xad or (c >= 0x600 and c <= 0x605) or c == 0x61c or c == 0x6dd or c == 0x70f or
+        c == 0x180e or (c >= 0x200b and c <= 0x200f) or (c >= 0x2028 and c <= 0x202e) or (c >= 0x2060 and c <= 0x206f) or
+        (c >= 0xe000 and c <= 0xf8ff) or c == 0xfeff or (c >= 0xfff0 and c <= 0xfffb) or c >= 0xe0000
+}
+
+pub fn create_group(v: mut Voice, at: usize, g: proto.CreateGroup, out: mut Outbox) {
+    if not good_name(g.name) { return }
+    if let p = g.password {
+        if not good_name(p) { return }
+    }
+    let kind = if g.kind == GROUP_OPEN or g.kind == GROUP_ISOLATED { g.kind } else { GROUP_NORMAL }
+    let group = Group { id: Uuid.random(), name: g.name.copy(), password: g.password.copy(), kind: kind }
+    let id = group.id
+    to_all(v, proto.ADD_GROUP, proto.add_group(id, group.name, group.password != none, kind), mut out)
+    v.groups.push(group)
+    enter(mut v, at, some(id), mut out)
+}
+
+pub fn join_group(v: mut Voice, at: usize, wanted: proto.JoinGroup, out: mut Outbox) {
+    let g = v.group_at(wanted.group) else return
+    if v.members[at].group == some(wanted.group) { return }
+    if let p = v.groups[g].password {
+        let given = wanted.password.copy() ?? String()
+        if not compare_digest(p.to_bytes(), given.to_bytes()) {
+            out.payloads.push(Payload { connection: v.members[at].connection, channel: proto.JOINED_GROUP, data: proto.joined_group(none, true) })
+            return
+        }
+    }
+    enter(mut v, at, some(wanted.group), mut out)
+}
+
+pub fn leave_group(v: mut Voice, at: usize, out: mut Outbox) {
+    enter(mut v, at, none, mut out)
+}
+
+fn enter(v: mut Voice, at: usize, group: Uuid?, out: mut Outbox) {
+    v.members[at].group = group
+    out.changed = true
+    share_state(v, at, mut out)
+    out.payloads.push(Payload { connection: v.members[at].connection, channel: proto.JOINED_GROUP, data: proto.joined_group(group, false) })
+    drop_empty_groups(mut v, mut out)
+}
+
+fn drop_empty_groups(v: mut Voice, out: mut Outbox) {
+    var used = Set<Uuid>()
+    for m in v.members {
+        if let g = m.group { used.insert(g) }
+    }
+    var empty = List<Uuid>()
+    for g in v.groups {
+        if not used.contains(g.id) { empty.push(g.id) }
+    }
+    if empty.is_empty() { return }
+    out.changed = true
+    v.groups.retain(|g| used.contains(g.id))
+    for id in empty { to_all(v, proto.REMOVE_GROUP, proto.id_only(id), mut out) }
+}
+
+// --- voice ---------------------------------------------------------------------------------------
+
+/// One tick's datagrams. Nothing in them is trusted: one that doesn't read, or whose sender,
+/// key and address don't belong together, is skipped and the rest go on.
+pub fn receive(v: mut Voice, batch: List<(u64, List<u8>)>, places: List<Place>, now: i64, s: Settings, out: mut Outbox) {
+    let watch = Stopwatch.start()
+    var ids = Map<Uuid, usize>()
+    var ciphers = List<AesGcm?>()
+    for at in 0..v.members.len() {
+        ids.insert(v.members[at].id, at)
+        ciphers.push(if v.members[at].key.len() == 16 { some(AesGcm.new(v.members[at].key)) } else { none })
+    }
+    var where = Map<u64, usize>()
+    for i in 0..places.len() { where.insert(places[i].player, i) }
+    // Each member's place, so the speakers' loops needn't look it up.
+    var at_place = List<usize?>()
+    for m in v.members { at_place.push(where.get(m.player)) }
+
+    for i in 0..batch.len() {
+        if watch.micros() > s.budget_us {
+            out.dropped += i32.wrap(batch.len() - i)
+            break
+        }
+        let (peer, data) = batch[i]
+        let ok(env) = proto.read_envelope(data) else continue
+        let at = ids.get(env.player) else continue
+        let cipher = ciphers[at] else continue
+        let ok(packet) = proto.open(cipher, env.sealed) else continue
+        match packet {
+            FromClient.Authenticate(id, key) => {
+                if id != env.player or not compare_digest(key, v.members[at].key) { continue }
+                // A connection that's up stays with its address, so a copied packet can't move it.
+                if v.members[at].link == LINK_UP and v.members[at].peer != peer { continue }
+                if v.members[at].link != LINK_UP {
+                    v.members[at].link = LINK_PROVEN
+                    v.members[at].peer = peer
+                    out.changed = true
+                }
+                out.datagrams.push(Datagram { peer: peer, data: proto.seal(cipher, proto.authenticate_ack()) })
+                continue
+            },
+            _ => {},
+        }
+        if v.members[at].link == LINK_NONE or v.members[at].peer != peer { continue }
+        if not within_rate(mut v.members[at], now) { continue }
+        out.changed = true
+        v.members[at].heard_at = now
+        match packet {
+            FromClient.ConnectionCheck => {
+                if v.members[at].link == LINK_PROVEN {
+                    v.members[at].link = LINK_UP
+                    share_state(v, at, mut out)
+                }
+                out.datagrams.push(Datagram { peer: peer, data: proto.seal(cipher, proto.connection_check_ack()) })
+            },
+            FromClient.Mic(m) => {
+                if v.members[at].link == LINK_UP { speak(mut v, at, m, ciphers, places, at_place, watch, now, s, mut out) }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn within_rate(m: mut Member, now: i64) -> bool {
+    if now - m.window_at >= 1000 or now < m.window_at {
+        m.window_at = now
+        m.window_count = 0
+    }
+    m.window_count += 1
+    return m.window_count <= MAX_PER_SECOND
+}
+
+fn notify(m: mut Member, now: i64, text: str, out: mut Outbox) {
+    if m.notified_at != 0 and now - m.notified_at < NOTICE_EVERY_MS { return }
+    m.notified_at = now
+    out.notices.push(Notice { player: m.player, text: String(text) })
+}
+
+fn speak(v: mut Voice, at: usize, m: Mic, ciphers: List<AesGcm?>, places: List<Place>, at_place: List<usize?>, watch: Stopwatch, now: i64, s: Settings, out: mut Outbox) {
+    if v.members[at].muted {
+        notify(mut v.members[at], now, "An operator muted you in voice chat", mut out)
+        return
+    }
+    if not v.members[at].may_speak {
+        notify(mut v.members[at], now, "You don't have permission to speak in voice chat", mut out)
+        return
+    }
+    let speaker = v.members[at].id
+    let group = v.members[at].group
+    let on_air = v.members[at].broadcasting or now < v.members[at].on_air_until
+    var nearby = not on_air
+    if let id = group {
+        if let g = v.group_at(id) { nearby = nearby and v.groups[g].kind == GROUP_OPEN }
+    }
+    let flat = proto.group_sound(speaker, m)
+    let reach = if m.whispering { s.whisper_distance } else { s.distance }
+    let placed = if nearby { proto.player_sound(speaker, m, f32.nearest(reach)) } else { List<u8>() }
+    let from = at_place[at]
+    // A block of margin, as the listener may have moved since the tick began.
+    let limit = (reach + 1.0) * (reach + 1.0)
+    for i in 0..v.members.len() {
+        if i == at or v.members[i].link != LINK_UP or v.members[i].disabled { continue }
+        let together = group != none and v.members[i].group == group
+        var near = false
+        if nearby and not together {
+            if let a = from {
+                if let b = at_place[i] {
+                    let dx = places[a].x - places[b].x
+                    let dy = places[a].y - places[b].y
+                    let dz = places[a].z - places[b].z
+                    near = places[a].world == places[b].world and dx * dx + dy * dy + dz * dz <= limit
+                }
+            }
+            if near {
+                if let id = v.members[i].group {
+                    if let g = v.group_at(id) { near = v.groups[g].kind != GROUP_ISOLATED }
+                }
+            }
+        }
+        if not (on_air or together or near) { continue }
+        if not v.members[i].may_listen {
+            notify(mut v.members[i], now, "You don't have permission to listen to voice chat", mut out)
+            continue
+        }
+        if watch.micros() > s.budget_us {
+            out.dropped += 1
+            return
+        }
+        let cipher = ciphers[i] else continue
+        out.datagrams.push(Datagram { peer: v.members[i].peer, data: proto.seal(cipher, if near { placed.copy() } else { flat.copy() }) })
+    }
+}

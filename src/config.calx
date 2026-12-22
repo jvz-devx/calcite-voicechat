@@ -1,0 +1,88 @@
+/// The plugin's settings, permissions and saved mutes.
+module src.config
+
+import calcite.{AbiError}
+import calcite.attrs.{Access, Owner, config, nbt, permission, save}
+import calcite.kit.{Nbt}
+import src.voice.{Settings}
+
+@config
+pub struct Config {
+    /// The UDP port voice goes over. Open it in the firewall, for UDP. From 1024 to 65535.
+    pub port: i32 = 24454
+    /// The local IP address to listen on. 0.0.0.0 is every IPv4 address, :: every IPv6 one.
+    pub bind_address: String = "0.0.0.0"
+    /// The address clients send voice to, as host, host:port or :port. Empty for the address they
+    /// joined with. Set it if the game goes through a proxy that voice doesn't.
+    pub voice_host: String = ""
+    /// How many blocks away a voice can be heard.
+    pub distance: f64 = 48.0
+    /// How many blocks away a whisper can be heard.
+    pub whisper_distance: f64 = 24.0
+    /// What clients tune their audio for: voip, audio or lowdelay.
+    pub codec: String = "voip"
+    /// The largest audio packet in bytes, from 256 to 1275.
+    pub mtu: i32 = 1275
+    /// Milliseconds between checks that a client is still there. It's gone after ten without an answer.
+    pub keep_alive_ms: i32 = 1000
+    /// Whether players can make and join groups.
+    pub groups: bool = true
+    /// Whether clients may record what they hear.
+    pub allow_recording: bool = true
+    /// Milliseconds of CPU time the voice of one tick may take. What doesn't fit is dropped. Keep it
+    /// under the plugin's tick-budget-ms, which is 10 unless you raised it.
+    pub voice_budget_ms: i32 = 6
+}
+
+impl Config {
+    /// The settings with every number inside what clients and the host take.
+    pub fn settings(self) -> Settings {
+        let far = if self.distance >= 1.0 and self.distance <= 1000000.0 { self.distance } else { 48.0 }
+        let near = if self.whisper_distance >= 1.0 and self.whisper_distance <= far { self.whisper_distance } else { far / 2.0 }
+        return Settings {
+            port: self.port.max(1024).min(65535),
+            voice_host: self.voice_host.copy(),
+            distance: far,
+            whisper_distance: near,
+            codec: if self.codec == "audio" { 1 } else if self.codec == "lowdelay" { 2 } else { 0 },
+            mtu: self.mtu.max(256).min(1275),
+            keep_alive_ms: self.keep_alive_ms.max(1000).min(60000),
+            groups: self.groups,
+            recording: self.allow_recording,
+            budget_us: u64.wrap(self.voice_budget_ms.max(1).min(1000)) * 1000,
+        }
+    }
+
+    pub fn address(self) -> String {
+        let port = self.port.max(1024).min(65535)
+        return if self.bind_address.contains(":") { "[{self.bind_address}]:{port}" } else { "{self.bind_address}:{port}" }
+    }
+}
+
+@permission("voicechat.speak", default: Access.Everyone)
+pub struct MaySpeak {}
+
+@permission("voicechat.listen", default: Access.Everyone)
+pub struct MayListen {}
+
+@permission("voicechat.groups", default: Access.Everyone)
+pub struct MayGroup {}
+
+@permission("voicechat.broadcast", default: Access.Op, level: 2)
+pub struct MayBroadcast {}
+
+@permission("voicechat.admin", default: Access.Op, level: 2)
+pub struct MayAdmin {}
+
+@nbt
+pub struct Muted {
+    pub most: u64
+    pub least: u64
+    pub name: String
+}
+
+/// Players an operator muted, kept over restarts.
+@save(per: Owner.Global)
+pub struct Mutes {
+    pub players: List<Muted> = []
+}

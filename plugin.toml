@@ -1,0 +1,5 @@
+id = "voicechat"
+name = "Voice chat"
+version = "0.1.0"
+api_version = "1.7"
+capabilities = ["events", "commands", "persistence", "modded_clients", "udp_listen", "messaging"]

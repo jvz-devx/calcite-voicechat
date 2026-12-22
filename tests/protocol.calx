@@ -1,0 +1,120 @@
+/// The bytes of each packet, written out by hand from the wire format.
+module tests.protocol
+
+import src.protocol_v20 as proto
+import src.protocol_v20.{FromClient, Mic, SecretInfo, StateInfo}
+import src.wire.{Reader}
+import std.crypto.{AesGcm}
+import std.random.{Random}
+import std.uuid.{Uuid}
+
+const ID_HEX: str = "00112233445566778899aabbccddeeff"
+
+fn id() -> Uuid {
+    return Uuid.new(0x0011223344556677, 0x8899aabbccddeeff)
+}
+
+fn hex(data: List<u8>) -> String {
+    let digits = "0123456789abcdef".to_bytes()
+    var out = List<u8>()
+    for b in data {
+        out.push(digits[usize(b) >> 4])
+        out.push(digits[usize(b & 15)])
+    }
+    return String.from_utf8(out)!
+}
+
+fn raw(text: String) -> List<u8> {
+    var out = List<u8>()
+    var high: u8? = none
+    for c in text.to_bytes() {
+        if c == 32 { continue }
+        let d = if c >= 97 { c - 87 } else { c - 48 }
+        if let h = high {
+            out.push(h * 16 + d)
+            high = none
+        } else { high = some(d) }
+    }
+    return out
+}
+
+@test
+fn payloads_from_a_client() {
+    assert(proto.read_request_secret(raw("00000014"))! == 20)
+    assert(proto.read_update_state([1])!)
+    let g = proto.read_create_group(raw("02 6869 01 03 616263 0002"))!
+    assert(g.name == "hi" and g.password == some(String("abc")) and g.kind == 2)
+    let j = proto.read_join_group(raw("{ID_HEX} 00"))!
+    assert(j.group == id() and j.password == none)
+    // Cut off, or with something left over.
+    if let ok(_) = proto.read_request_secret(raw("000014")) { panic("read it") }
+    if let ok(_) = proto.read_request_secret(raw("0000001400")) { panic("read it") }
+    if let ok(_) = proto.read_create_group(raw("02 68")) { panic("read it") }
+    if let ok(_) = proto.read_create_group(raw("ffffffff0f")) { panic("read it") }
+}
+
+@test
+fn payloads_to_a_client() {
+    let s = SecretInfo {
+        key: raw("0102030405060708090a0b0c0d0e0f10"), port: 24454, player: id(), codec: 0, mtu: 1275, distance: 48.0,
+        keep_alive_ms: 1000, groups: true, voice_host: String(""), recording: true,
+    }
+    assert(proto.secret(s) == raw("0102030405060708090a0b0c0d0e0f10 00005f86 {ID_HEX} 00 000004fb 4048000000000000 000003e8 01 00 01"))
+    let st = StateInfo { player: id(), name: String("Bob"), disabled: false, disconnected: true, group: none }
+    assert(proto.state(st) == raw("00 01 {ID_HEX} 03 426f62 00"))
+    let grouped = StateInfo { player: id(), name: String("Bob"), disabled: true, disconnected: false, group: some(id()) }
+    assert(proto.states([grouped]) == raw("00000001 01 00 {ID_HEX} 03 426f62 01 {ID_HEX}"))
+    assert(proto.add_group(id(), String("hi"), true, 1) == raw("{ID_HEX} 02 6869 01 00 00 0001"))
+    assert(proto.joined_group(some(id()), false) == raw("01 {ID_HEX} 00"))
+    assert(proto.id_only(id()) == raw(String(ID_HEX)))
+}
+
+@test
+fn sounds() {
+    let m = Mic { opus: [0xaa, 0xbb], sequence: 258, whispering: true }
+    assert(proto.player_sound(id(), m, 24.0) == raw("02 {ID_HEX} {ID_HEX} 02 aabb 0000000000000102 41c00000 01"))
+    assert(proto.group_sound(id(), m) == raw("03 {ID_HEX} {ID_HEX} 02 aabb 0000000000000102 00"))
+}
+
+@test
+fn seals_as_nist_does() {
+    // Test case 2 of the GCM specification: a zero key, IV and block.
+    let zero = raw("00000000000000000000000000000000")
+    let iv = raw("000000000000000000000000")
+    assert(hex(AesGcm.new(zero).encrypt(iv, zero)) == "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+}
+
+@test
+fn opens_what_it_seals() {
+    let cipher = AesGcm.new(raw(String(ID_HEX)))
+    let a = proto.seal(cipher, [9])
+    let b = proto.seal(cipher, [9])
+    assert(a.len() == 31 and a[0] == 0xff and a[1] == 29)
+    assert(a != b)
+    match proto.open(cipher, a[2..].copy())! {
+        FromClient.ConnectionCheck => {},
+        _ => panic("another packet"),
+    }
+}
+
+@test
+fn noise_never_breaks_it() {
+    var rng = Random.new(7)
+    let cipher = AesGcm.new(raw(String(ID_HEX)))
+    var bad = 0
+    for _ in 0..20000 {
+        var data = List<u8>()
+        let n = rng.next_u64() % 90
+        for _ in 0..n { data.push(u8.wrap(rng.next_u64())) }
+        if n > 0 and rng.next_u64() % 2 == 0 { data[0] = 0xff }
+        if let ok(e) = proto.read_envelope(data) { if let ok(_) = proto.open(cipher, e.sealed) { panic("read it") } }
+        if let err(_) = proto.read_create_group(data) { bad += 1 }
+        if let err(_) = proto.read_join_group(data) { bad += 1 }
+        if let err(_) = proto.read_request_secret(data) { bad += 1 }
+        // Noise that's sealed well gets further.
+        let sealed = proto.seal(cipher, data)
+        var r = Reader.new(sealed[1..].copy())
+        if let err(_) = proto.open(cipher, r.array(4096)!) { bad += 1 }
+    }
+    assert(bad > 0)
+}
